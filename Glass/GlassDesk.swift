@@ -450,6 +450,7 @@ final class GlassDesk {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
+        window.appearance = NSAppearance(named: .darkAqua)
         window.isReleasedWhenClosed = false
         window.level = place(id).pinned ? .floating : .normal
         window.contentView = NSHostingView(rootView: CardView(id: id, floating: true).environment(self))

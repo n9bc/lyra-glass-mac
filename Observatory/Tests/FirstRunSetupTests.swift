@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import Observatory
 
@@ -53,5 +54,14 @@ final class FirstRunSetupTests: XCTestCase {
         XCTAssertEqual(pdf.path, "/Apps/lyra.app/Contents/MacOS/docs/Lyra-Getting-Started.pdf")
         XCTAssertEqual(C.quickStartURL(executableDir: dir, exists: { _ in false }), C.quickStartWebURL)
         XCTAssertEqual(C.quickStartURL(executableDir: nil, exists: { _ in true }), C.quickStartWebURL)
+    }
+
+    /// Its text is white in Lyra Glass, on a see-through background, so the window itself must be dark on a light Mac.
+    @MainActor func testTheNoticeIsDarkWhateverTheMacsLook() {
+        _ = NSApplication.shared
+        FirstRunSetupSheet.present(on: nil, status: { nil })
+        defer { FirstRunSetupSheet.dismiss() }
+        // The window's own setting, not `effectiveAppearance`, which is dark on a dark Mac anyway.
+        XCTAssertEqual(FirstRunSetupSheet.sheet?.appearance?.name, .darkAqua)
     }
 }
