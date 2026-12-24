@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Follow README.md on a machine that has never built Lyra Glass.
+# It runs only on GitHub's throwaway Macs: it removes every Homebrew package.
+set -euo pipefail
+[[ "${GITHUB_ACTIONS:-}" == true ]] || { echo "only for GitHub's machines" >&2; exit 1; }
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SERVED="$(cd "$HERE/../.." && pwd)"
+APP="$HOME/lyra-glass-mac/build/Lyra Glass.app"
+SHOTS="$HOME/shots"; mkdir -p "$SHOTS"
+say() { printf '\n######## %s\n' "$*"; }
+
+# A new login shell with nothing of this job's settings, like a new Terminal window.
+fresh_shell() {
+    env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" TERM=xterm-256color SHELL=/bin/zsh \
+        HOMEBREW_NO_ASK=1 /bin/zsh -l "$1"
+}
+follow() { # section start, section end, script
+    { echo 'set -e'; echo 'set -x'; python3 "$HERE/blocks.py" "$SERVED/README.md" "$1" "$2"; } > "$3"
+    cat "$3"; fresh_shell "$3"
+}
+check_app() {
+    for _ in $(seq 30); do pgrep -x "Lyra Glass" >/dev/null && break; sleep 2; done
+    sleep 60
+    pgrep -x "Lyra Glass" || { echo "Lyra Glass is not running"; ls -t ~/Library/Logs/DiagnosticReports | head; exit 1; }
+    screencapture -x "$SHOTS/$1.png" || echo "no screenshot"
+}
+
+say "This machine"; sw_vers; df -h "$HOME" | tail -1
+say "Make it like a new Mac"
+brew list --formula | xargs brew uninstall --formula --force --ignore-dependencies >/dev/null
+brew autoremove >/dev/null || true
+[[ -z "$(brew list --formula)" ]] || { echo "left over:"; brew list --formula; }
+# Homebrew's "Next steps" line, and the tool switch its installer makes.
+echo 'eval "$(/opt/homebrew/bin/brew shellenv zsh)"' > ~/.zprofile
+rm -f ~/.zshrc ~/.zshenv
+sudo xcode-select --switch /Library/Developer/CommandLineTools
+
+# The README's clone command, unchanged, gets the code under test.
+git -C "$SERVED" checkout -q -B main
+git config --global "url.file://$SERVED.insteadOf" "https://github.com/n9bc/lyra-glass-mac.git"
+
+say "Follow 'Build it'"
+follow "## Build it" "### Update it" "$HOME/build-it.zsh"
+fresh_shell <(echo 'xcodebuild -version; swiftc --version; brew list --versions') || true
+check_app after-build
+
+say "First launch: signal tuning"
+WISDOM=""
+for _ in $(seq 90); do
+    WISDOM="$(find "$HOME/Library/Application Support" -name 'wdspWisdom01' -print -quit)"
+    [[ -n "$WISDOM" ]] && break
+    pgrep -x "Lyra Glass" >/dev/null || { echo "Lyra Glass stopped"; exit 1; }
+    sleep 20
+done
+echo "wisdom: ${WISDOM:-NOT FINISHED}"
+[[ -n "$WISDOM" ]] || exit 1
+sleep 20; pgrep -x "Lyra Glass"; screencapture -x "$SHOTS/after-tuning.png" || true
+find "$HOME/Library/Application Support" -name 'lyra-log*.txt' -exec tail -40 {} \;
+
+say "Deep CW reads Morse with the model inside the app"
+MODELS="$APP/Contents/Resources/models"; ls -l "$MODELS"
+[[ -s "$MODELS/deepcw-LICENSE.txt" ]]
+echo "cmake --build ~/lyra-glass-mac/build --target test_deepcw_decoder && ~/lyra-glass-mac/build/test_deepcw_decoder '$MODELS' deepcw" > "$HOME/deepcw.zsh"
+fresh_shell "$HOME/deepcw.zsh"
+
+say "Follow 'Update it' after a change that adds a file"
+pkill -x "Lyra Glass"; sleep 5
+mkdir -p "$SERVED/Observatory/Console"
+echo '@_cdecl("readme_update_probe") public func readmeUpdateProbe() {}' > "$SERVED/Observatory/Console/ReadmeUpdateProbe.swift"
+git -C "$SERVED" add Observatory/Console/ReadmeUpdateProbe.swift
+git -C "$SERVED" -c user.name=test -c user.email=test@example.invalid commit -qm "test: a new file"
+follow "### Update it" "## What's unfinished" "$HOME/update-it.zsh"
+nm "$APP/Contents/MacOS/Lyra Glass" | grep readme_update_probe
+open "$APP"; check_app after-update
+say "Everything passed"; df -h "$HOME" | tail -1; du -sh "$HOME/lyra-glass-mac" /opt/homebrew

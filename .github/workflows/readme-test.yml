@@ -1,0 +1,26 @@
+name: Follow the README on a clean Mac
+on:
+  push:
+    branches: [build-test]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - name: Get the code under test
+        run: git clone --quiet --branch build-test "https://github.com/${GITHUB_REPOSITORY}.git" "$HOME/served"
+      - name: Follow the README
+        run: '"$HOME/served/.github/readme-test/run.sh"'
+      - name: Keep the pictures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pictures-${{ matrix.os }}
+          path: ~/shots
+          if-no-files-found: ignore
