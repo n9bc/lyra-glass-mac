@@ -76,6 +76,10 @@ if(LYRA_DEEPCW_ONNX)
         COMMAND ${CMAKE_COMMAND} -E make_directory "${GLASS_MODELS}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LYRA_DEEPCW_ONNX}" "${GLASS_MODELS}/deepcw.onnx"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LYRA_DEEPCW_ONNX}.json" "${GLASS_MODELS}/deepcw.onnx.json")
+    if(LYRA_DEEPCW_LICENSE)
+        list(APPEND GLASS_STAGE
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LYRA_DEEPCW_LICENSE}" "${GLASS_MODELS}/deepcw-LICENSE.txt")
+    endif()
 endif()
 if(LYRA_CODESIGN_IDENTITY)
     list(APPEND GLASS_STAGE

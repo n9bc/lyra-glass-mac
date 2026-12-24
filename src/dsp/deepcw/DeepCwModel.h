@@ -3,8 +3,8 @@
 //
 // Lyra — Deep CW neural CW decoder: ONNX model engine.
 //
-// Runs the Deep CW model (e04/deepcw-engine, AGPL-3.0-only, © e04; not
-// committed to Lyra — see "Where the model comes from" below) under ONNX
+// Runs the Deep CW model (e04/deepcw-engine, AGPL-3.0-only, © e04; in
+// third_party/deepcw — see "Where the model comes from" below) under ONNX
 // Runtime (MIT, Microsoft): owns the session, the token table and the
 // spectrogram front-end, and decodes a window of 3200 Hz audio to CTC
 // log-probs.  Only the model's published metadata (model.onnx.json) is used;

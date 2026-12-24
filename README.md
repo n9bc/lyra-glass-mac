@@ -32,7 +32,7 @@ Type a call to see its QRZ profile, the distance and heading, and the bands you 
 
 <img src="docs/images/cw.jpg" width="720" alt="The CW Decoder card beside the CW Skim card">
 
-CW Decoder reads the signal you are tuned to. CW Skim reads the CW signals across the band at once and lists the calls it hears.
+CW Decoder reads the signal you are tuned to. CW Skim reads the CW signals across the band at once and lists the calls it hears. Both use Deep CW, a neural network by [e04](https://github.com/e04/deepcw-engine) that is included here.
 
 ### Work a contest
 
@@ -69,17 +69,16 @@ open "build/Lyra Glass.app"
 
 The radio engine shared with Lyra still uses Qt's Core and Gui libraries, which is why Homebrew installs `qt`. The interface doesn't use Qt.
 
-The first launch takes a few minutes while the signal processing tunes itself to your Mac. When macOS asks about devices on your local network, allow it, or Lyra Glass can't find the radio. The [build guide](docs/MACOS_BUILD.md) has the details, including the optional Deep CW model.
+The first launch takes a few minutes while the signal processing tunes itself to your Mac. When macOS asks about devices on your local network, allow it, or Lyra Glass can't find the radio. The [build guide](docs/MACOS_BUILD.md) has the details.
 
 ## What's unfinished
 
 - There is no ready-made app to download, and no automatic update.
 - PureSignal and the antenna sweep have not been tested on a radio in Lyra Glass.
 - Radios other than the Hermes Lite 2 have not been tried.
-- The Deep CW model is not included. Without it, CW Decoder uses its Classic engine.
 
 ## Credits and license
 
-Lyra Glass is free software under the [GNU General Public License, version 3 or later](LICENSE), with no warranty.
+Lyra Glass is free software under the [GNU General Public License, version 3 or later](LICENSE), with no warranty. The Deep CW model has its own license, the [GNU Affero General Public License, version 3](third_party/deepcw/LICENSE).
 
-**Rick Langford (N8SDR)** is the author of Lyra. **Brent Crier (N9BC)** makes Lyra Glass. It also builds on WDSP by Dr. Warren Pratt (NR0V), openHPSDR Thetis, fldigi and other open-source work. [CREDITS.md](CREDITS.md) lists everyone, and [NOTICE.md](NOTICE.md) has the copyright and license details.
+**Rick Langford (N8SDR)** is the author of Lyra. **Brent Crier (N9BC)** makes Lyra Glass. It also builds on WDSP by Dr. Warren Pratt (NR0V), openHPSDR Thetis, fldigi, Deep CW by e04 and other open-source work. [CREDITS.md](CREDITS.md) lists everyone, and [NOTICE.md](NOTICE.md) has the copyright and license details.

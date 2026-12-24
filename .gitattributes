@@ -10,3 +10,5 @@
 *.ico  binary
 *.dll  binary
 *.bundle binary
+*.onnx binary
+third_party/deepcw/model.onnx.json -text

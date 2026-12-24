@@ -74,8 +74,8 @@ add_subdirectory(third_party/portaudio EXCLUDE_FROM_ALL)
 # license are committed under third_party/onnxruntime; the runtime library
 # comes from the system (see third_party/onnxruntime/README.md).  Imported
 # as a SHARED lib.  Used by src/dsp/deepcw/ to run the Deep CW model
-# (e04, AGPL-3.0-only; the model file is not committed — it is bundled at
-# build time from LYRA_DEEPCW_MODEL_DIR, see below).
+# (e04, AGPL-3.0-only; the model is in third_party/deepcw and is bundled
+# at build time, see LYRA_DEEPCW_MODEL_DIR below).
 set(ORT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime)
 add_library(onnxruntime SHARED IMPORTED)
 # The runtime library comes from the system (macOS: `brew install onnxruntime`).
@@ -924,10 +924,11 @@ if(APPLE)
 endif()
 
 # Deep CW neural CW decoder — copy the model into the build's models/
-# folder.  The model (e04, AGPL-3.0-only) is not committed: point
-# LYRA_DEEPCW_MODEL_DIR at a deepcw-engine checkout (model.onnx +
-# model.onnx.json) or any folder holding deepcw.onnx + deepcw.onnx.json.
-# Either way it lands as deepcw.onnx/.json.  Without it the copy is skipped
+# folder.  The model (e04, AGPL-3.0-only) is in third_party/deepcw.  To use
+# another one, point LYRA_DEEPCW_MODEL_DIR at a deepcw-engine checkout
+# (model.onnx + model.onnx.json) or any folder holding deepcw.onnx +
+# deepcw.onnx.json.  Either way it lands as deepcw.onnx/.json, with the
+# folder's LICENSE beside it.  Set it to "" and the copy is skipped
 # and Deep CW looks in the per-user models folder at runtime instead
 # (classic decoder unaffected).
 #
@@ -935,7 +936,7 @@ endif()
 # codesign treats every file under Contents/MacOS as nested code and refuses
 # to sign the bundle around a data file there ("code object is not signed at
 # all").  WdspEngine looks in Resources/models first on macOS.
-set(LYRA_DEEPCW_MODEL_DIR "" CACHE PATH
+set(LYRA_DEEPCW_MODEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/deepcw" CACHE PATH
     "Folder with the Deep CW model (model.onnx or deepcw.onnx, plus its .json)")
 if(APPLE)
     set(LYRA_MODELS_DIR "$<TARGET_BUNDLE_CONTENT_DIR:lyra>/Resources/models")
@@ -956,6 +957,11 @@ if(LYRA_DEEPCW_MODEL_DIR)
                             "neither model.onnx(.json) nor deepcw.onnx(.json).")
     endif()
 endif()
+# The model's license travels with it into the app.
+set(LYRA_DEEPCW_LICENSE "")
+if(LYRA_DEEPCW_ONNX AND EXISTS "${LYRA_DEEPCW_MODEL_DIR}/LICENSE")
+    set(LYRA_DEEPCW_LICENSE "${LYRA_DEEPCW_MODEL_DIR}/LICENSE")
+endif()
 if(LYRA_DEEPCW_ONNX)
     message(STATUS "Deep CW model: ${LYRA_DEEPCW_ONNX}")
     add_custom_command(TARGET lyra POST_BUILD
@@ -966,8 +972,14 @@ if(LYRA_DEEPCW_ONNX)
             "${LYRA_DEEPCW_ONNX}.json" "${LYRA_MODELS_DIR}/deepcw.onnx.json"
         COMMENT "Bundling Deep CW model into models/"
         VERBATIM)
+    if(LYRA_DEEPCW_LICENSE)
+        add_custom_command(TARGET lyra POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${LYRA_DEEPCW_LICENSE}" "${LYRA_MODELS_DIR}/deepcw-LICENSE.txt"
+            VERBATIM)
+    endif()
 else()
-    message(STATUS "Deep CW model not bundled (LYRA_DEEPCW_MODEL_DIR unset); "
+    message(STATUS "Deep CW model not bundled (LYRA_DEEPCW_MODEL_DIR is empty); "
                    "Lyra will look in the per-user models folder at runtime.")
 endif()
 

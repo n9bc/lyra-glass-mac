@@ -38,12 +38,12 @@ cmake --build build --target lyra_glass -j8
 
 The result is `build/Lyra Glass.app`.
 
-### Optional: the Deep CW model
+### The Deep CW model
 
-The Deep CW decoder needs a model file that is not part of this repository,
-because it has its own license (AGPL 3.0). If you have it, add
-`-DLYRA_DEEPCW_MODEL_DIR=/path/to/the/folder` to the first command in this
-step. The Classic decoder works without it.
+The build puts the Deep CW model from `third_party/deepcw/` into the app. It
+has its own license (AGPL 3.0), which goes in beside it. To use another copy
+of the model, add `-DLYRA_DEEPCW_MODEL_DIR=/path/to/the/folder` to the first
+command in this step.
 
 ## 4. First launch
 

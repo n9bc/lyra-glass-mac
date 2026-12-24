@@ -253,12 +253,14 @@ program's registry settings — `src/hostapi/asio/pa_asio.cpp`, marked
 
 Lyra-cpp's optional neural CW (Morse) decode engine
 (`src/dsp/deepcw/`) runs the **DeepCW** model by e04
-(https://github.com/e04/web-deep-cw-decoder), distributed as
+(https://github.com/e04/deepcw-engine), distributed as
 `model.onnx` + `model.onnx.json` under the **GNU Affero General
-Public License v3.0 only**.  The model is not committed to this
-repository.  A build bundles it only when `LYRA_DEEPCW_MODEL_DIR`
-points at a copy (installed as `models/deepcw.onnx` + `.json`);
-otherwise Lyra loads it at runtime from the per-user models folder.
+Public License v3.0 only**.  The model is included unchanged in
+`third_party/deepcw/`, with its license text in
+`third_party/deepcw/LICENSE`.  It comes from commit `9185d5d` of
+e04's repository, which was published under that license.  A build
+puts it in the app as `models/deepcw.onnx` + `.json`, with the
+license beside it.
 Anyone redistributing a Lyra build that includes the model must
 also meet the AGPL-3.0 terms for the model.  GPL v3 section 13
 permits combining a GPL v3 work with an AGPL v3 work; each part

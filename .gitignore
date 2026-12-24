@@ -59,8 +59,8 @@ __pycache__/
 # never committed (see CMakeLists OutputDir / installer/lyra.iss).
 dist/
 
-# Deep CW neural CW decoder — the model (AGPL-3.0-only) is a large binary,
-# never committed; CMake bundles it from LYRA_DEEPCW_MODEL_DIR.
+# Deep CW neural CW decoder — the model is committed in third_party/deepcw.
+# Local copies in models/ are not.
 models/*.onnx
 models/*.onnx.json
 # ...including local rollback backups of swapped-in models (e.g. exp16 .bak).

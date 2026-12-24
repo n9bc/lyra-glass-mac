@@ -111,8 +111,8 @@ FSM → Morse lookup).  fldigi is GPL v3+.
 Lyra-cpp's optional neural CW decode engine runs the **DeepCW**
 model by **e04** (spectrogram → neural network → CTC), via
 **ONNX Runtime** (Microsoft, MIT).  The model is AGPL-3.0-only and
-is not part of Lyra's source tree — see [NOTICE.md](NOTICE.md).
-  https://github.com/e04/web-deep-cw-decoder
+is included in `third_party/deepcw/` — see [NOTICE.md](NOTICE.md).
+  https://github.com/e04/deepcw-engine
 
 - **e04** — author of DeepCW: the model, its training and the ONNX
   export Lyra loads.
