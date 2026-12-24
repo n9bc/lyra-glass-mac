@@ -8,6 +8,8 @@ Lyra Glass is a Mac app that runs a software-defined ham radio: receiver, transm
 
 Lyra Glass is made by Brent Crier (N9BC). It is a modified version of Lyra, not one of Rick's own releases, so please don't send Rick support requests for it.
 
+> **You build it yourself.** This page has the source code. There is no ready-to-use app to download, and Lyra Glass doesn't update itself. To update, get the newest code and build it again. The steps are under [Build it](#build-it).
+
 ## What it can do
 
 ### See the band and tune with the mouse
@@ -57,23 +59,76 @@ QRZ lookups, uploads and the AI features need your own accounts or a local AI mo
 
 ## Build it
 
-There is no download yet: this repository is source code only. You need Xcode and [Homebrew](https://brew.sh).
+You don't need to know how to program, but you will paste commands into Terminal, one at a time. Wait for each one to finish before you paste the next.
 
-```bash
-brew install cmake ninja pkg-config fftw onnxruntime qt
-tools/build_wdsp_macos.sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_PREFIX_PATH=/opt/homebrew/opt/qt -DLYRA_GLASS=ON
-cmake --build build --target lyra_glass -j8
-open "build/Lyra Glass.app"
-```
+1. Install **Xcode** from the App Store. Open it once and accept its license.
+2. Install **Homebrew** with the command on [brew.sh](https://brew.sh). When it finishes, run the commands it shows under "Next steps".
+3. Install the tools Lyra Glass needs:
+
+   ```bash
+   brew install cmake ninja pkg-config fftw onnxruntime qt
+   ```
+
+4. Get the code. This makes a folder called `lyra-glass-mac` in your home folder:
+
+   ```bash
+   git clone https://github.com/n9bc/lyra-glass-mac.git ~/lyra-glass-mac
+   ```
+
+   ```bash
+   cd ~/lyra-glass-mac
+   ```
+
+5. Build the signal processing library:
+
+   ```bash
+   tools/build_wdsp_macos.sh
+   ```
+
+6. Build the app:
+
+   ```bash
+   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_PREFIX_PATH=/opt/homebrew/opt/qt -DLYRA_GLASS=ON
+   ```
+
+   ```bash
+   cmake --build build --target lyra_glass -j8
+   ```
+
+7. Open it:
+
+   ```bash
+   open "build/Lyra Glass.app"
+   ```
 
 The radio engine shared with Lyra still uses Qt's Core and Gui libraries, which is why Homebrew installs `qt`. The interface doesn't use Qt.
 
 The first launch takes a few minutes while the signal processing tunes itself to your Mac. When macOS asks about devices on your local network, allow it, or Lyra Glass can't find the radio. The [build guide](docs/MACOS_BUILD.md) has the details.
 
+### Update it
+
+Quit Lyra Glass, then get the newest code and build again:
+
+```bash
+cd ~/lyra-glass-mac
+```
+
+```bash
+git pull
+```
+
+```bash
+tools/build_wdsp_macos.sh
+```
+
+```bash
+cmake --build build --target lyra_glass -j8
+```
+
+**Check for Updates**, in the Lyra Glass menu, only tells you about new versions of Rick's original Lyra. It doesn't download anything or update Lyra Glass.
+
 ## What's unfinished
 
-- There is no ready-made app to download, and no automatic update.
 - PureSignal and the antenna sweep have not been tested on a radio in Lyra Glass.
 - Radios other than the Hermes Lite 2 have not been tried.
 
