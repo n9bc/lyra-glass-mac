@@ -4,7 +4,14 @@ Lyra Glass builds on a Mac with Apple silicon and macOS 26 or later.
 
 ## 1. Install the tools
 
-Install Xcode, then:
+Install Xcode, open it once, and make it the one your Mac builds with. The
+command line tools alone can't build Lyra Glass:
+
+```bash
+sudo xcode-select --switch /Applications/Xcode.app
+```
+
+Then install the rest with Homebrew:
 
 ```bash
 brew install cmake ninja pkg-config fftw onnxruntime qt

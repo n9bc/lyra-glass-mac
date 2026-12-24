@@ -63,13 +63,19 @@ You don't need to know how to program, but you will paste commands into Terminal
 
 1. Install **Xcode** from the App Store. Open it once and accept its license.
 2. Install **Homebrew** with the command on [brew.sh](https://brew.sh). When it finishes, run the commands it shows under "Next steps".
-3. Install the tools Lyra Glass needs:
+3. Tell your Mac to build with the full Xcode. Homebrew's installer can switch it to a smaller set of tools that can't build Lyra Glass. This asks for your Mac's password, which stays hidden as you type:
+
+   ```bash
+   sudo xcode-select --switch /Applications/Xcode.app
+   ```
+
+4. Install the tools Lyra Glass needs. If it asks whether to go on, type `y` and press Return:
 
    ```bash
    brew install cmake ninja pkg-config fftw onnxruntime qt
    ```
 
-4. Get the code. This makes a folder called `lyra-glass-mac` in your home folder:
+5. Get the code. This makes a folder called `lyra-glass-mac` in your home folder:
 
    ```bash
    git clone https://github.com/n9bc/lyra-glass-mac.git ~/lyra-glass-mac
@@ -79,13 +85,13 @@ You don't need to know how to program, but you will paste commands into Terminal
    cd ~/lyra-glass-mac
    ```
 
-5. Build the signal processing library:
+6. Build the signal processing library:
 
    ```bash
    tools/build_wdsp_macos.sh
    ```
 
-6. Build the app:
+7. Build the app:
 
    ```bash
    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_PREFIX_PATH=/opt/homebrew/opt/qt -DLYRA_GLASS=ON
@@ -95,7 +101,7 @@ You don't need to know how to program, but you will paste commands into Terminal
    cmake --build build --target lyra_glass -j8
    ```
 
-7. Open it:
+8. Open it:
 
    ```bash
    open "build/Lyra Glass.app"
@@ -119,6 +125,10 @@ git pull
 
 ```bash
 tools/build_wdsp_macos.sh
+```
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_PREFIX_PATH=/opt/homebrew/opt/qt -DLYRA_GLASS=ON
 ```
 
 ```bash
