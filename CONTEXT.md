@@ -1,6 +1,6 @@
-# Lyra Mac Edition
+# Lyra Glass
 
-Lyra Mac Edition ("Lyra" for short) is a software-defined radio console for the Hermes-Lite 2. This glossary covers its MCP server (how an outside agent reads, controls and keys the radio, and how the operator decides what that agent may do) CW Skim (how Lyra finds and names the CW stations on the band by itself), how the console shows spots and its top bar, and spurs (the steady carriers made in the shack, and how Lyra cancels them).
+Lyra Glass ("Lyra" for short) is a software-defined radio console for the Hermes-Lite 2. This glossary covers its MCP server (how an outside agent reads, controls and keys the radio, and how the operator decides what that agent may do) CW Skim (how Lyra finds and names the CW stations on the band by itself), how the console shows spots and its top bar, and spurs (the steady carriers made in the shack, and how Lyra cancels them).
 
 ## Language
 

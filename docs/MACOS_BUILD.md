@@ -1,200 +1,66 @@
-# Building and running Lyra on macOS (Apple Silicon)
+# Building Lyra Glass
 
-Status: **builds, launches, and runs the RX DSP chain natively on
-arm64.** Not yet validated against real Hermes Lite 2 hardware — see
-"What is not verified" at the bottom.
+Lyra Glass builds on a Mac with Apple silicon and macOS 26 or later.
 
-Verified on macOS 26.6 / Apple M5 / Xcode 26.6 (Apple clang 21),
-Qt 6.11.1, Lyra v0.21.1.
+## 1. Install the tools
 
----
-
-## 1. Prerequisites
+Install Xcode, then:
 
 ```bash
-brew install cmake ninja qt fftw pkg-config
+brew install cmake ninja pkg-config fftw onnxruntime qt
 ```
 
-Homebrew's `qt` is currently 6.11.1, which satisfies the project's
-`find_package(Qt6 6.11 REQUIRED)` pin exactly. Xcode command line tools
-supply clang.
+The interface is SwiftUI and Metal. The radio engine shared with Lyra still
+uses Qt's Core and Gui libraries, version 6.11 or later, so the build needs `qt`.
 
-## 2. Build the WDSP DSP engine
-
-Lyra loads WDSP at runtime. `_native/` in the source tree contains
-**Windows DLLs only**, so the macOS engine is compiled from upstream
-source:
+## 2. Build the WDSP library
 
 ```bash
 tools/build_wdsp_macos.sh
 ```
 
-This fetches TAPR `OpenHPSDR-wdsp` (WDSP 2.11) into `build/wdsp-macos/`,
-pinned to commit `e69de50d1d702216098019013899ad87534c64e0` (the checkout
-and `version.c` are verified), compiles its 81 translation units against
-the POSIX shim in `third_party/wdsp_posix/include/`, links
-`build/_native/libwdsp.dylib`, and verifies the exports Lyra requires are
-present. Set `WDSP_UPSTREAM` to a URL or path of another clone of the
-repository to fetch the pin from there (for example when GitHub is
-unreachable).
+This fetches WDSP 2.11 from the TAPR `OpenHPSDR-wdsp` repository, checks that
+it is the exact commit Lyra expects, and builds `build/_native/libwdsp.dylib`.
+Set `WDSP_UPSTREAM` to another clone's URL or path to fetch it from there.
 
-Set `WDSP_ARCH="arm64 x86_64"` for a universal build.
-
-Re-run the script whenever `third_party/wdsp_posix/include/` changes — the
-shim is compiled into `libwdsp.dylib`, so a Lyra rebuild alone does not pick
-it up. (The shim maps WDSP's MMCSS "Pro Audio" calls onto
-`QOS_CLASS_USER_INTERACTIVE` for its DSP threads.)
+Run the script again whenever `third_party/wdsp_posix/include/` changes,
+because those files are compiled into the library.
 
 ## 3. Build the app
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_PREFIX_PATH=/opt/homebrew/opt/qt
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_PREFIX_PATH=/opt/homebrew/opt/qt -DLYRA_GLASS=ON
 ```
 
 ```bash
-cmake --build build -j8
+cmake --build build --target lyra_glass -j8
 ```
 
-The result is `build/lyra.app`. The build stages `libwdsp.dylib` into
-`lyra.app/Contents/MacOS/_native/` where the loader expects it.
+The result is `build/Lyra Glass.app`.
 
-## 4. Run
+### Optional: the Deep CW model
+
+The Deep CW decoder needs a model file that is not part of this repository,
+because it has its own license (AGPL 3.0). If you have it, add
+`-DLYRA_DEEPCW_MODEL_DIR=/path/to/the/folder` to the first command in this
+step. The Classic decoder works without it.
+
+## 4. First launch
+
+- The first launch works out the fastest signal processing for your Mac. It
+  took about 3.5 minutes on an M5, and later launches skip it.
+- macOS asks for access to your **local network**. Allow it: Lyra Glass finds
+  the radio by a broadcast on that network.
+- Transmit is always off when Lyra Glass starts.
+
+## 5. Make a copy that runs on another Mac (optional)
+
+The app from step 3 uses the libraries Homebrew installed, so it runs only on
+a Mac that has them. This puts them inside the app and signs it again:
 
 ```bash
-./build/lyra.app/Contents/MacOS/lyra
+BUNDLE_ID=com.n9bc.lyra-glass tools/package_macos.sh "build/Lyra Glass.app"
 ```
 
-## 5. Package (optional)
-
-The bundle from step 3 resolves Qt from the Homebrew prefix, so it only runs
-on a machine that has that exact Qt. To make it self-contained:
-
-```bash
-tools/package_macos.sh
-```
-
-This stages Qt and the QML modules with `macdeployqt`, relocates the FFTW the
-WDSP engine needs, and re-signs the bundle — then **asserts** the result
-rather than assuming it: exactly one `LC_RPATH`
-(`@executable_path/../Frameworks`), zero absolute Homebrew references
-anywhere in the bundle, and a signature carrying the real bundle identifier.
-
-The failure it exists to prevent is subtle. `macdeployqt` rewrites the main
-binary's Qt references but leaves CMake's Homebrew rpath in place, so the
-bundled Qt *plugins* — which reference Qt as `@rpath/QtCore.framework/…` —
-still resolve to Homebrew. Qt then loads **twice**, registering duplicate
-Objective-C classes, and the app dies on launch. The bundle looks complete;
-only running it reveals the problem. Hence `BUILD_RPATH` in CMakeLists.txt
-and the assertions in the script.
-
-Verify a packaged bundle by running it from outside the build tree — that is
-the only real test of self-containment:
-
-```bash
-ditto build/lyra.app /tmp/lyra-test/lyra.app && open /tmp/lyra-test/lyra.app
-```
-
-Signing is ad-hoc by default; set `SIGN_ID` to a Developer ID for something
-distributable. Notarisation and DMG creation are not covered here.
-
-First launch performs a one-time FFTW "wisdom" build (an `FFTW_PATIENT`
-plan search tuned to your CPU). It takes **about 3.5 minutes on an M5**
-and shows a progress notice; the result is cached under
-`~/Library/Application Support/N8SDR/Lyra-cpp/fftw/`. Later launches
-import it in well under a second.
-
-macOS will prompt for **local network** access on first discovery — the
-HL2 is found by UDP broadcast, so this must be allowed.
-
----
-
-## How the port works
-
-Everything platform-specific lives behind `src/platform/`. On Windows
-those headers compile to nothing and the original Win32 code is used, so
-**the Windows build is unaffected**.
-
-| Concern | Windows | macOS |
-|---|---|---|
-| Sync primitives in the verbatim ChannelMaster port | Win32 critical sections / semaphores | `src/platform/win32_compat.h` → recursive `pthread_mutex`, GCD dispatch semaphores |
-| Sockets in `hl2_stream.cpp` | Winsock2 | `src/platform/socket_compat.h` → BSD sockets |
-| Loading the DSP engine | `LoadLibraryExW` / `GetProcAddress` | `src/platform/dynamic_library.h` → `dlopen` / `dlsym` |
-| Wire-thread scheduling | MMCSS "Pro Audio" | `src/platform/thread_priority.h` → Mach time-constraint policy |
-| Kernel UDP drop counters | `GetUdpStatisticsEx` | `net.inet.udp.stats` sysctl (`udps_fullsock` ≡ `dwInErrors`) |
-| Audio host API | WASAPI | CoreAudio |
-| Graphics | Direct3D | Metal (Qt RHI selects automatically) |
-
-The compat headers deliberately implement **only** the surface the code
-actually uses, so an unported call site fails at compile time rather than
-silently misbehaving.
-
-### Why the ported code was not rewritten
-
-The files under `src/wire/` are a deliberate line-for-line port of the
-openHPSDR Thetis reference and are audited against it. Rewriting their
-Win32 primitives into `std::mutex` / `std::counting_semaphore` would
-destroy that parity and make every upstream merge a manual
-reconciliation. Supplying the primitives instead keeps the diff to the
-ported files at essentially zero.
-
----
-
-## WDSP 2.11 engine notes (macOS and Windows)
-
-* **Missing PureSignal entry points.** WDSP 2.11 exports none of the six
-  1.x PureSignal knobs (`SetPSIntsAndSpi`, `SetPSMapMode`, `SetPSPinMode`,
-  `SetPSPtol`, `SetPSStabilize`, `psccF`), on macOS or in the bundled
-  `_native/wdsp.dll`, and Lyra's call table no longer declares them
-  (`src/wire/wdspcalls.h`). The one name Lyra still declares that 2.11
-  lacks is `SetPSDeadlockMinFrac`: `resolve_wdsp_calls` logs it as
-  `UNRESOLVED WDSP export` at startup, and `src/ps/PsFsm.cpp` skips the
-  call through its null check. `test_ivac` therefore reports one missing
-  export and fails its "0 unresolved" assertion.
-
-* **Wisdom filename.** Both the macOS engine and the bundled Windows DLL
-  (WDSP 2.11) write `wdspWisdom01`; WDSP 1.x engines wrote
-  `wdspWisdom00`. `wdsp_native.cpp` probes for both names — hardcoding
-  one made every launch repeat the multi-minute plan search.
-
----
-
-## Known differences from the Windows build
-
-* **FTDI USB-BCD amp control** is stubbed on POSIX (pre-existing
-  `#ifdef`, unchanged by this port).
-
-* **Windows performance knobs** (process priority class, the
-  `NetworkThrottlingIndex` registry fix) are inert stubs; the macOS
-  equivalent is the Mach time-constraint scheduling in
-  `src/platform/thread_priority.cpp`.
-
----
-
-## What is not verified
-
-**RX against a real Hermes Lite 2 works.** Confirmed 2026-09-08 against an
-HL2 (firmware 7.4) at 192.168.1.46: discovery, connection, a ~5.25 MB/s
-EP6 stream at 192 kHz, a live panadapter, and an S-meter reading real
-signals. (An earlier revision of this document said no radio had been
-connected — that was wrong; the rig record shows one present since
-2026-08-10.)
-
-**TX against real hardware is still unvalidated on macOS.** Other confirmed
-items:
-
-* WDSP builds native arm64 and runs — the full RXA chain
-  (`OpenChannel` → `SetRXAMode` → `fexchange0`) produces correctly
-  AGC-normalised demodulated audio.
-* The app launches, renders the complete UI on Metal, loads the engine
-  and resolves 92/92 required symbols.
-* 11 of the project's standalone tests pass. (`test_p2_session`
-  requires a radio IP argument; `test_cw_decoder`, `test_profile` and
-  `test_profile_rack` do not compile against the current API — these
-  three are **pre-existing** staleness in `scratch/`, unrelated to the
-  port, and fail on Windows too.)
-
-Still to do before calling macOS supported: bring up against a real
-HL2 (discovery → RX audio → TX), confirm the EP2 writer holds its
-~2.6 ms cadence under load, and package with `macdeployqt` into a
-self-contained `.app` / `.dmg` (the current bundle still resolves Qt
-from the Homebrew prefix).
+The signature is ad hoc by default. Set `SIGN_ID` to your own Developer ID to
+sign it for other people. The script does not notarize the app.

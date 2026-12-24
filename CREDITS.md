@@ -1,19 +1,18 @@
 # Credits — Lyra-cpp
 
-## Lyra Mac Edition and Lyra Glass
+## Lyra Glass
 
-**Both Mac apps are built on Lyra by Rick Langford (N8SDR), and
-exist because of Rick's hard work.**  Rick created Lyra: the radio
-engine, the receive and transmit design, and the features the Mac
-apps carry over all began there.  The logbook is ported from
+**Lyra Glass is built on Lyra by Rick Langford (N8SDR), and exists
+because of Rick's hard work.**  Rick created Lyra: the radio
+engine, the receive and transmit design, and the features Lyra
+Glass carries over all began there.  The logbook is ported from
 SDRLoggerPlus, also by Rick and contributors.
 
 - **Rick Langford (N8SDR)** — creator and author of Lyra.
   https://github.com/N8SDR1/Lyra-SDR-cpp
-- **Brent Crier (N9BC)** — the Mac versions: Lyra Mac Edition and
-  Lyra Glass.
+- **Brent Crier (N9BC)** — Lyra Glass, the Mac app.
 
-Everyone credited below for Lyra is credited for the Mac apps too.
+Everyone credited below for Lyra is credited for Lyra Glass too.
 
 ---
 

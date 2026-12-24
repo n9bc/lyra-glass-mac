@@ -15,11 +15,10 @@ projects.
 - **Copyright:** (C) 2026 Rick Langford (N8SDR) and Lyra contributors
 - **License:** GNU General Public License v3 or later
 
-**Lyra Mac Edition** and **Lyra Glass** are modified versions of
-Lyra, made for macOS by Brent Crier (N9BC) since September 2026 and
-distributed under the same license.  They are not Rick Langford's
-own releases.  Lyra's original copyright and license notices still
-apply.  This repository is one snapshot of the modified source, taken
+**Lyra Glass** is a modified version of Lyra, made for macOS by
+Brent Crier (N9BC) since September 2026 and distributed under the
+same license.  It is not one of Rick Langford's own releases.
+Lyra's original copyright and license notices still apply.  This repository is one snapshot of the modified source, taken
 in December 2026; Lyra's own history is in the upstream repository
 above.
 
@@ -35,13 +34,14 @@ above.
 
 ### Usage in Lyra-cpp
 
-Lyra-cpp links the pre-built WDSP DLL (`wdsp.dll`) and calls into
-it from native C++ via cffi-equivalent bindings.  The DLL is
-distributed as-is with Warren Pratt's original copyright and
-license preserved.
+Lyra Glass loads WDSP as a separate library (`libwdsp.dylib`) and
+calls into it from native C++.  `tools/build_wdsp_macos.sh` builds
+that library from Warren Pratt's published source, whose original
+copyright and license are preserved.  WDSP itself is not included
+in this repository.
 
 Source-level WDSP ports (where Lyra-cpp incorporates WDSP source
-directly rather than calling the DLL — e.g. parts of the
+directly rather than calling the library — e.g. parts of the
 captured-profile noise reduction, the eventual PureSignal calcc.c
 and iqc.c port for v0.3) carry per-file attribution comments
 naming the original WDSP source file and Warren Pratt's copyright.
@@ -324,6 +324,18 @@ be sold as a standalone product.
 > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 > SOFTWARE.
+
+---
+
+## Qt — libraries used by the radio engine
+
+- **Project:** Qt 6 (Core and Gui)
+- **Upstream:** https://www.qt.io
+- **Copyright:** (C) The Qt Company Ltd. and other contributors
+- **License:** GNU Lesser General Public License v3
+
+The radio engine links Qt as shared libraries.  Qt is not included in
+this repository.
 
 ---
 
