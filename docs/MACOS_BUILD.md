@@ -55,7 +55,8 @@ command in this step.
 ## 4. First launch
 
 - The first launch works out the fastest signal processing for your Mac. It
-  took about 3.5 minutes on an M5, and later launches skip it.
+  took 3.5 minutes on an M5 and 13 minutes on a slower test Mac. Later
+  launches skip it.
 - macOS asks for access to your **local network**. Allow it: Lyra Glass finds
   the radio by a broadcast on that network.
 - Transmit is always off when Lyra Glass starts.
