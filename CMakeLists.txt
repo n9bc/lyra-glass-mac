@@ -613,6 +613,7 @@ qt_add_executable(lyra
     src/engine/StartupSnapshot.cpp
     src/grid.h
     src/grid.cpp
+    src/wxmetar.h
     src/wxservice.h
     src/wxservice.cpp
     src/solarservice.h
@@ -1789,6 +1790,19 @@ target_include_directories(test_transverter_check PRIVATE src)
 target_compile_definitions(test_transverter_check PRIVATE LYRA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 set_target_properties(test_transverter_check PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 add_test(NAME transverter_check COMMAND test_transverter_check)
+
+# Wind from a weather.gov station, converted by the unit each value names
+# (src/wxmetar.h).  Qt Core only, no network.
+#   cmake --build build --target test_wx_metar
+#   ctest --test-dir build -R '^wx_metar$'
+add_executable(test_wx_metar EXCLUDE_FROM_ALL
+    scratch/test_wx_metar.cpp
+    src/wxmetar.h
+)
+target_include_directories(test_wx_metar PRIVATE src)
+target_link_libraries(test_wx_metar PRIVATE Qt6::Core)
+set_target_properties(test_wx_metar PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+add_test(NAME wx_metar COMMAND test_wx_metar)
 
 # #89 Stage A — voice-keyer injector core unit test (ClipRecorderPlayer).
 # Qt-free / DSP-free by design; EXCLUDE_FROM_ALL so the normal `lyra` build is
