@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+<channel>
+<title>DX-World</title>
+<link>https://www.dx-world.net</link>
+<description>DX news</description>
+<item>
+<title>3Y0K Bouvet &#8211; team on the island</title>
+<link>https://www.dx-world.net/3y0k-bouvet/</link>
+<pubDate>Sun, 20 Dec 2026 18:30:00 +0000</pubDate>
+<description><![CDATA[<p>The team is <b>on the island</b> and QRV.</p>]]></description>
+</item>
+<item>
+<title>VK9CZ Cocos Keeling</title>
+<link>https://www.dx-world.net/vk9cz/</link>
+<pubDate>Sat, 19 Dec 2026 09:00:00 +0000</pubDate>
+<description>Holiday operation from Cocos.</description>
+</item>
+</channel>
+</rss>

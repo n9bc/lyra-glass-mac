@@ -1,0 +1,159 @@
+# Composition parity list, checked by composition_parity_static
+# (scratch/composition_parity.cmake). ASCII only, and no semicolon or square
+# bracket anywhere. `#` starts a comment.
+#
+# Every class the app's composition builds today, frozen at the Phase 0
+# baseline, with its status from docs/architecture/swift_only_mapping.md
+# section 9. Phase 1 edits this file on purpose in the step that moves,
+# drops or adds a service.
+#
+#   KEEP   must be built somewhere in the composition set
+#   DROP   a dropped feature, may still be built until its step, never in src/engine
+#   UI     a Qt UI object that leaves with MainWindow, never in src/engine
+#   ALLOW  a generic utility, no requirement either way
+#
+# KEEP lines also name where the class is built: owner=main (src/main.cpp),
+# host (src/engine) or mw (the MainWindow constructor and builders).
+#
+# Since step 1a.5c the scan reads main.cpp as the Swift console build
+# compiles it, which no longer constructs MainWindow, so no KEEP is owner=mw
+# and the MainWindow bodies are not scanned. The DROP and UI rows below that
+# only MainWindow built carry step 1b: their code leaves the tree there, with
+# the Qt UI build.
+# ANCHOR1 is an ANCHOR that must occur exactly once (a TX hook wired twice
+# by a move is as wrong as one lost).
+#
+# STATUS  CLASS                  STEP   OWNER          REASON
+
+# --- src/main.cpp ---
+# Ticket 07 (qt-free-engine) moved the core services from main.cpp into
+# EngineHost::buildCore (src/engine/EngineHostCore.cpp) and the deferred
+# radio-layer start into EngineHost::startRadioLayer
+# (src/engine/EngineHostRadioLayer.cpp), so they are owner=host. The
+# Waterfall ID was on the drop list (design 5) until Brent kept it on
+# 2026-12-06, so its controller is KEEP, not DROP, and may be built in
+# src/engine.
+KEEP    QGuiApplication        -      owner=main     app object, was QApplication until Phase 4
+KEEP    HL2Discovery           -      owner=host     engine
+KEEP    HL2Stream              -      owner=host     engine
+KEEP    WdspNative             -      owner=host     engine
+KEEP    WdspEngine             -      owner=host     engine
+KEEP    Prefs                  -      owner=host     settings
+KEEP    QSettings              -      owner=host     ProfileManager store
+KEEP    ProfileManager         -      owner=host     profiles
+KEEP    WxService              1a.1b  owner=host     weather, host holds it, alerts move at 1a.5b
+KEEP    MeterModel             1a.3a  owner=host     one instance since 1a.3a
+KEEP    Hl2Ep6MicSource        -      owner=host     engine, deferred start
+ALLOW   TxFilter               -      local helper struct built with make_shared
+KEEP    WaterfallIdController  -      owner=host     Waterfall ID, kept by Brent 2026-12-06 (f565a0de, e87b6680), built by the radio layer
+DROP    HidVfoWheel            1b     Windows Raw Input only
+DROP    MainWindow             1b     replaced by EngineHost
+KEEP    EngineHost             1a.0   owner=main     the engine composition root
+
+# --- the MainWindow constructor ---
+UI      TooltipGate            1b     Qt tooltip filter
+UI      PopupFocusGuard        1b     Qt popup focus filter
+DROP    P2RxBridge             1b     Protocol 2 dropped
+KEEP    ActiveFrontEndModel    1a.1a  owner=host     front-end controls, null P2 bridge
+KEEP    ConnectionController   1a.2   owner=host     Start/Stop, connect, watchdog, rig switch
+KEEP    RxControls             1a.3d  owner=host     sample rate, band recall, zero beat, CW decoder
+ALLOW   EngineRxPort           -      RxControls' engine adapter, built with make_unique
+UI      Help                   1b     QML help bridge
+KEEP    Bands                  1a.1a  owner=host     band list
+KEEP    BandPlan               1a.1a  owner=host     band plan
+KEEP    StatusBus              1a.1a  owner=host     status messages
+UI      QLabel                 1b     telemetry strip
+KEEP    RecorderEngine         1a.1c  owner=host     session recorder
+KEEP    SessionConverter       1a.1c  owner=host     MP4 converter
+KEEP    IqSession              -      owner=host     raw RX1 IQ capture / playback (LYRA_IQ_* launch vars)
+KEEP    TimeSync               1a.1b  owner=host     NTP drift check
+KEEP    BandMemory             1a.3b  owner=host     restores TX drive
+KEEP    GenSlots               1a.1a  owner=host     general coverage slots
+KEEP    XvtrSlots              1a.3b  owner=host     DDS, PA overlay, RX-only TX block
+KEEP    TimeStations           1a.1a  owner=host     time stations
+DROP    MemoryStore            1b     memory bank dropped (user, 2026-11-26)
+DROP    EibiStore              1b     EiBi dropped
+KEEP    TunerMemory            1a.1a  owner=host     UI state and QSettings
+KEEP    EqModel                1a.3c  owner=host     TX rack and RX EQ, built twice
+KEEP    CwMacroModel           1a.3c  owner=host     keys CW, built before TCI
+KEEP    QsoTracker             1a.1a  owner=host     QSO tracker
+KEEP    ClipBank               1a.3c  owner=host     keyer clips
+KEEP    VoiceKeyer             1a.3c  owner=host     keyer
+KEEP    SpeechModel            1a.3c  owner=host     TX rack
+KEEP    CombinatorModel        1a.3c  owner=host     TX rack
+KEEP    PlateModel             1a.3c  owner=host     TX rack
+KEEP    SpotStore              1a.1b  owner=host     spots
+KEEP    SpotHoleFeeder         1a.1b  owner=host     spot feed
+KEEP    DxClusterFeeder        1a.1b  owner=host     spot feed
+KEEP    CwSkim                 -      owner=host     CW Skim, receive-only skimmer feeding the spot bus
+KEEP    SkimWorker             -      owner=host     CW Skim worker thread, built by CwSkim
+DROP    QSystemTrayIcon        1b     alerts become macOS notifications
+KEEP    TciServer              1a.4   owner=host     TCI
+DROP    DeskLink               1b     remote desk link dropped
+DROP    SerialPtt              1b     serial PTT dropped, user decision 2026-12-06
+DROP    SerialCwKey            1b     serial CW key dropped, user decision 2026-12-06
+KEEP    TxController           -      owner=host     console keying path, MCP transmit keys through it
+KEEP    McpServer              -      owner=host     MCP server, loopback only, off by default
+DROP    CatServer              1b     CAT dropped, user decision 2026-11-26
+KEEP    SolarService           1a.1b  owner=host     solar data
+KEEP    QrvClient              1a.1b  owner=host     QRV status
+KEEP    CompanionLauncher      1a.1b  owner=host     companion apps
+KEEP    NcdxfFollow            1a.1b  owner=host     beacon follow, receive-only
+KEEP    BandReplay             -      owner=host     band rewind, save and replay, the transmitter is locked while it plays
+DROP    UsbBcd                 1b     Windows-only
+UI      QWidget                1b     central placeholder, toolbar
+UI      ProfileUi              1b     QML Save-Profile helper
+UI      DockDragController     1b     dock dragging
+UI      HelpHint               1b     help overlay
+UI      HelpCard               1b     help overlay
+
+# --- buildDocks, buildMenus, buildToolbar, restoreLayout, initLayoutUndo ---
+UI      FloatingDockMemory     1b     Qt docks
+UI      DockStateWatcher       1b     Qt docks
+UI      QrvPanel               1b     Qt panel
+UI      SolarPanel             1b     Qt panel
+UI      LogDialog              1b     Qt log window, Reveal Log replaces it
+UI      ToolBarHandleCursor    1b     Qt toolbar
+UI      QToolButton            1b     Qt toolbar
+UI      QMenu                  1b     Qt menus
+ALLOW   QTimer                 -      utility
+UI      WxIndicator            1b     Qt toolbar weather lamp
+DROP    UpdateChecker          1b     update check dropped, design 5
+
+# --- anchors: statements on the TX path and the start-up order ---
+# Matched as plain text, never a regex, across main.cpp and src/engine (and
+# all of mainwindow.cpp while the console build constructs MainWindow, which
+# it no longer does since 1a.5c).
+ANCHOR  SendpInboundTCITxAudio(
+ANCHOR  SendpTxEqProcessor(&lyra::ui::EqModel::txProcessCb)
+ANCHOR  SendpTxCalNoise(
+ANCHOR  SendpTxSpeechProcessor(
+ANCHOR  SendpTxCombinatorProcessor(
+ANCHOR  SendpTxPlateProcessor(
+ANCHOR  SendpTxBurstProcessor(
+ANCHOR  &lyra::dsp::WdspEngine::setTxMuted
+ANCHOR  setVoxRxRmsProvider(
+ANCHOR  registerTxControl(lyra::ipc::HL2Stream::TxControl{
+ANCHOR  profiles->applyDefaultAtStartup(
+# LyraEngineFacade is KEEP in the mapping, but a factory builds it, which
+# the class extractor cannot see. This anchor holds it instead.
+ANCHOR  lyra_create_engine_facade(
+ANCHOR1 new EqModel(EqModel::Side::Tx
+ANCHOR1 new SpeechModel(
+ANCHOR1 new CombinatorModel(
+ANCHOR1 new PlateModel(
+ANCHOR  new EqModel(EqModel::Side::Rx
+ANCHOR1 setAgcFloorProvider(
+ANCHOR1 setRxEqEngine(
+ANCHOR1 setKeyFn(
+ANCHOR1 setBlockedFn(
+ANCHOR1 SendpTxMicRecordTap(&keyerMicRecordTap)
+ANCHOR1 SendpTxClipInject(&keyerClipInject)
+ANCHOR1 setRxRecordTap(
+ANCHOR1 setTxActiveProbe(
+ANCHOR1 setTxLockout(
+ANCHOR1 setStreamingActivity(
+ANCHOR  setSuppressLocalTxBadge(
+
+# --- counts ---
+COUNT   MeterModel             1      one instance since 1a.3a

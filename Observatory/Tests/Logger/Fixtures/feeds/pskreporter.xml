@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<receptionReports>
+  <lastSequenceNumber value="69673623560"/>
+  <maxFlowStartSeconds value="1781291147"/>
+  <receptionReport receiverCallsign="K1RA-PI" receiverLocator="FM18cr" senderCallsign="W1AW" senderLocator="EM65vi" frequency="14075745" flowStartSeconds="1781290305" mode="FT8" isSender="1" sNR="-18" />
+  <receptionReport receiverCallsign="VE3ABC" receiverLocator="FN03" senderCallsign="W1AW" senderLocator="EM65vi" frequency="7074000" flowStartSeconds="1781290000" mode="FT4" sNR="3" />
+  <receptionReport receiverCallsign="DL1XYZ" receiverLocator="JO31" senderCallsign="W1AW" frequency="14074000" flowStartSeconds="1781290600" mode="FT8" sNR="-11" />
+  <receptionReport receiverCallsign="NOGRID" senderCallsign="W1AW" senderLocator="EM65" frequency="14074000" flowStartSeconds="1781290600" mode="FT8" sNR="-5" />
+  <activeReceiver callsign="K1RA-PI" locator="FM18cr" frequency="14075000" mode="FT8"/>
+</receptionReports>

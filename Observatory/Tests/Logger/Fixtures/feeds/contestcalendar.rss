@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<rss version="2.0">
+<channel>
+<title>WA7BNM Contest Calendar</title>
+<item><title>RAC Winter Contest</title><link>https://www.contestcalendar.com/contestdetails.php?ref=1</link><description>0000Z-2359Z, Dec 26</description></item>
+<item><title>Stew Perry Topband Challenge</title><link>https://www.contestcalendar.com/contestdetails.php?ref=2</link><description>1500Z, Dec 26 to 1500Z, Dec 27</description></item>
+<item><title>Original QRP Contest CW</title><link>https://www.contestcalendar.com/contestdetails.php?ref=3</link><description>1500Z, Dec 26 to 1500Z, Dec 27 and 0000Z-2359Z, Dec 28</description></item>
+<item><title>ARRL RTTY Roundup</title><link>https://www.contestcalendar.com/contestdetails.php?ref=4</link><description>1800Z, Jan 2 to 2400Z, Jan 3</description></item>
+<item><title>Phone Fray</title><link>https://www.contestcalendar.com/contestdetails.php?ref=5</link><description>0230Z-0300Z, Dec 21</description></item>
+<item><title>Late Night Sprint</title><link>https://www.contestcalendar.com/contestdetails.php?ref=6</link><description>2300Z-0100Z, Dec 21</description></item>
+<item><title>No Times Given</title><link>https://www.contestcalendar.com/contestdetails.php?ref=7</link><description>See rules</description></item>
+</channel>
+</rss>

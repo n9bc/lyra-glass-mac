@@ -1,0 +1,4 @@
+[{"spotId":38001234,"activator":"K1ABC","frequency":"14062","mode":"CW","reference":"US-0001","parkName":null,"spotTime":"2026-12-21T15:04:05","spotter":"W2XYZ","comments":"tnx park to park","source":"RBN","invalid":null,"name":"Acadia National Park","locationDesc":"US-ME","grid4":"FN54","grid6":"FN54wh","latitude":44.31,"longitude":-68.21,"count":3,"expire":540},
+{"spotId":38001240,"activator":"ve3abc/p","frequency":"7185.5","mode":"SSB","reference":"CA-0123","parkName":"Algonquin","spotTime":"2026-12-21T15:06:00.250","spotter":"VE3ABC","comments":"","source":"Web","invalid":null,"name":"Algonquin Provincial Park","locationDesc":"CA-ON","grid4":"FN05","grid6":"FN05aa","latitude":45.5,"longitude":-78.3,"count":1,"expire":600},
+{"spotId":38001241,"activator":"","frequency":"14074","mode":"FT8","reference":"US-0002"},
+{"spotId":38001242,"activator":"N0CALL","frequency":"","mode":"FT8","reference":"US-0003","name":"Somewhere State Park"}]

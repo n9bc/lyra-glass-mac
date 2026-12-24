@@ -1,0 +1,56 @@
+# _obs_only(<text> <out> <err>): <text> as the Swift console build
+# (LYRA_OBSERVATORY=ON) compiles it.  Each `#if !LYRA_OBSERVATORY` ... `#endif`
+# block is cut, and each `#if LYRA_OBSERVATORY` block keeps only its part
+# before `#else`.  Those blocks hold the Qt UI build's paths, which go at swift-
+# only step 1b.  No other `#if` is modelled, so a block with another `#if`
+# inside, or with no `#endif`, is refused: <err> gets the reason and <out> the
+# text unchanged.  <err> is empty on success.
+#
+# Used by composition_parity.cmake and mainwindow_include.cmake.
+
+function(_obs_only text out err)
+    set(${err} "" PARENT_SCOPE)
+    set(_t "${text}")
+    foreach(_kind cut keep)
+        if(_kind STREQUAL "cut")
+            set(_open "#if !LYRA_OBSERVATORY")
+        else()
+            set(_open "#if LYRA_OBSERVATORY")
+        endif()
+        string(LENGTH "${_open}" _olen)
+        while(TRUE)
+            string(FIND "${_t}" "${_open}" _s)
+            if(_s EQUAL -1)
+                break()
+            endif()
+            math(EXPR _bs "${_s} + ${_olen}")
+            string(SUBSTRING "${_t}" ${_bs} -1 _rest)
+            string(FIND "${_rest}" "#endif" _e)
+            if(_e EQUAL -1)
+                set(${err} "`${_open}` with no `#endif`" PARENT_SCOPE)
+                set(${out} "${text}" PARENT_SCOPE)
+                return()
+            endif()
+            string(SUBSTRING "${_rest}" 0 ${_e} _blk)
+            if(_blk MATCHES "#[ \t]*if")
+                set(${err} "a `${_open}` block holds another `#if`, which is not modelled" PARENT_SCOPE)
+                set(${out} "${text}" PARENT_SCOPE)
+                return()
+            endif()
+            set(_kept "")
+            if(_kind STREQUAL "keep")
+                string(FIND "${_blk}" "#else" _el)
+                if(_el EQUAL -1)
+                    set(_kept "${_blk}")
+                else()
+                    string(SUBSTRING "${_blk}" 0 ${_el} _kept)
+                endif()
+            endif()
+            string(SUBSTRING "${_t}" 0 ${_s} _pre)
+            math(EXPR _after "${_e} + 6")
+            string(SUBSTRING "${_rest}" ${_after} -1 _post)
+            set(_t "${_pre}${_kept}${_post}")
+        endwhile()
+    endforeach()
+    set(${out} "${_t}" PARENT_SCOPE)
+endfunction()
