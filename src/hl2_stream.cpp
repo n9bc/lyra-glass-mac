@@ -1014,6 +1014,8 @@ void HL2Stream::onAutoLnaTick()
                          0, std::memory_order_relaxed) != 0);
     overloadLevel_ = ov ? std::min(overloadLevel_ + 1, 5)
                         : std::max(overloadLevel_ - 1, 0);
+    autoLnaLevel_  = ov ? std::min(autoLnaLevel_ + 1, 5)
+                        : std::max(autoLnaLevel_ - 1, 0);
     // Lamp + back-off both key on SUSTAINED overload (level > 3 ≈ 1.6 s
     // of genuine clipping), matching the reference "red after 3 cycles".
     // Diagnostic (LYRA_LNA_DEBUG=1): one line per ~2 s reporting how
@@ -1072,24 +1074,29 @@ void HL2Stream::onAutoLnaTick()
         adcOverloadTier_ = tier;
         emit adcOverloadChanged();
     }
-    if (!autoLnaEnabled_) {
+    // Do not touch RX gain while transmitting, or on what was seen then.
+    //
+    // The converter clips on our own transmit, which says nothing about the
+    // band.  The reference skips its RX auto-attenuator under `_mox`
+    // (`console.cs:21641`), but typed CW, macros, TCI CW and the KEY jack key
+    // the radio without MOX.  The CW watch sees all of those, and its over
+    // lasts through the gaps between letters and words (kCwQuietMs).
+    // Only the lamp above goes on.  The count, the hold and an acquire that is
+    // pending start afresh; a band change after the last key still acquires.
+    const bool cwOver = cwWatch_ == CwWatch::Over;
+    if (hostKeyed_() || fsmRunning_ || cwKeyingActive_ || cwKeyerBusy()
+        || cwxKeyDown_.load(std::memory_order_relaxed)
+        || (cwOver && cwQuietMs_ == 0)) {
+        autoLnaSettle_.start();
+        bandChange_ = false;
+    }
+    if (cwOver || (autoLnaSettle_.isValid()
+                   && autoLnaSettle_.elapsed() < kAutoLnaSettleMs)) {
+        autoLnaLevel_ = 0;
+        holdClock_.restart();
         return;
     }
-
-    // Do not touch RX gain while transmitting.
-    //
-    // The reference wraps its ENTIRE RX auto-attenuator block in
-    // `if (!_mox)` (`console.cs:21641`).  Only the counter/step-shift
-    // update at the top of handleOverload (`:21572-21585`) and the
-    // poll itself run while keyed — which is why the gate belongs
-    // here, after the tier update, not at the top of the tick.
-    //
-    // Without it the loop is driven by TX coupling into the front end
-    // rather than by band conditions: the converter clips on our own
-    // transmit, the loop backs the LNA off, and the result lands on
-    // the wire at unkey — gain moved for a reason that has nothing to
-    // do with what we are receiving.
-    if (mox_.load(std::memory_order_acquire)) {
+    if (!autoLnaEnabled_) {
         return;
     }
 
@@ -1100,7 +1107,7 @@ void HL2Stream::onAutoLnaTick()
     // recover" branch: the reference has none, and adding one stalls
     // the creep every time a single window clips, which on a busy band
     // is most of them.
-    if (sustained) {
+    if (ov && autoLnaLevel_ > 3) {
         // First confirmed overload ends the fast acquire — we have found
         // the edge, so hand back to the hold-paced creep.  The reference
         // clears the flag BEFORE its step guard (`console.cs:21694`), so
@@ -1311,6 +1318,7 @@ void HL2Stream::open(const QString &ip) {
     statsClock_.start();   // baseline for actual-elapsed dg/s
     // Auto-LNA / overload monitor: fresh accumulator + hold clock.
     overloadLevel_ = 0;
+    autoLnaLevel_ = 0;
     // Stage 2b2: adcOverloadNow_ retired.  onAutoLnaTick does NOT read
     // prn->adc[0].adc_overload — it consume-and-clears the sticky
     // adc_overload_seen latch the receive path sets, which is what the

@@ -90,6 +90,13 @@ template <auto F> struct Starter {
 bool startRadioOf(HL2Stream &, const std::function<bool()> &start);
 template struct Starter<&HL2Stream::startRadio_>;
 
+// open() starts Auto LNA's 100 ms loop too.
+template <auto T> struct AutoLna {
+    friend QTimer &autoLnaOf(HL2Stream &s) { return s.*T; }
+};
+QTimer &autoLnaOf(HL2Stream &);
+template struct AutoLna<&HL2Stream::autoLnaTimer_>;
+
 // In place of wire/MetisFrame.cpp: the datagrams the app composes come here, and
 // not one of them leaves the program.
 static std::function<void(const std::uint8_t *)> wireOut;
@@ -167,6 +174,7 @@ struct Radio {
     unsigned dice = 1;              // the same every time
     bool lost = false, half = false;   // this packet; its second frame is next
     double swr = 1.2;
+    bool overload = false;          // the converter clips
     // The readings as an element starts and as it ends say the opposite.
     enum class Edge { True, LooksBad, LooksGood } edge = Edge::True;
     enum class Late { None, Fwd, Rev } late = Late::None;   // one reading behind the other
@@ -284,7 +292,7 @@ struct Radio {
         sent.emplace_back(rf ? rawFor(kFwdW) : 0, rf ? rawFor(kFwdW * rho * rho) : 0);
         while (sent.size() > size_t(kErrMs / cycleMs) + 1) sent.pop_front();
         if (frames) {                                 // overload, forward, reverse, supply
-            header(0x00 | bits, 0, 0);
+            header(0x00 | bits, overload ? 0x0100 : 0, 0);
             header(0x08 | bits, 0, (late == Late::Fwd ? sent.front() : sent.back()).first);
             header(0x10 | bits, (late == Late::Rev ? sent.front() : sent.back()).second, 0);
             header(0x18 | bits, 0, 0);
@@ -2749,6 +2757,79 @@ static void hostKeyed(Rig &r) {
     SAME(r.radio.rfDuring(1000), 0);
 }
 
+// Auto LNA moves the gain for what is received, never for what is sent: not during a
+// transmission, not in the second after it, and nothing seen by then counts later.
+static void autoLna(Rig &r, const std::string &how) {
+    HL2Stream &st = r.st;
+    const bool cw = how == "text" || how == "key";
+    r.mode(cw ? kCwu : kUsb);
+    st.setAutoLnaHoldSec(1);
+    st.setLnaGainDb(20);
+    st.setAutoLna(true, false);
+    autoLnaOf(st).start();
+    // The gain has to stay for `ms`; what it is after that time, or when it moved.
+    const auto stays = [&](int ms) {
+        const int g = st.lnaGainDb();
+        QElapsedTimer t; t.start();
+        while (t.elapsed() < ms && st.lnaGainDb() == g) spin(5);
+        std::printf("info: %d dB, then %d dB after %lld ms\n", g, st.lnaGainDb(), (long long)t.elapsed());
+        return st.lnaGainDb() == g;
+    };
+    const auto moves = [&](int by, int withinMs) {
+        const int g = st.lnaGainDb();
+        CHECK(!stays(withinMs));
+        SAME(st.lnaGainDb(), g + by);
+    };
+    const auto receiving = [&] {                      // as before: 3 dB down, slowly up
+        r.radio.overload = true;
+        moves(-3, 800);
+        SAME(st.adcOverloadTier(), 2);
+        r.radio.overload = false;
+        spin(150);                                    // the last flag can be one more step
+        moves(+1, 1500);
+        moves(+1, 1500);
+    };
+    receiving();
+    if (how == "receive") {
+        st.noteBandChange();                          // a new band: up at once
+        const int g = st.lnaGainDb();
+        spin(600);
+        CHECK(st.lnaGainDb() >= g + 4);
+        return;
+    }
+
+    if (how == "text") sendText(r, 25);
+    else if (how == "key") {                          // the word gaps at 5 wpm
+        r.radio.pattern = {{240, true}, {1680, false}};
+        r.radio.patternMs = r.radio.ms;
+        spin(60);                                     // until the radio has told
+    } else {
+        if (how == "tune") st.setTuneEnabled(true);
+        st.requestMox(true);
+    }
+    st.noteBandChange();
+    CHECK(stays(3000));                               // no overload: not up
+    r.radio.overload = true;
+    CHECK(stays(2200));                               // nor down
+    SAME(st.adcOverloadTier(), 2);                    // but the light tells
+    st.setLnaGainDb(12);                              // the operator still can
+    CHECK(stays(700));
+    SAME(st.lnaGainDb(), 12);
+
+    if (how == "text") st.abortCw();
+    else if (how == "key") r.radio.key(false);
+    else st.requestMox(false);
+    CHECK(stays(800));                                // the flags that come late
+    SAME(st.adcOverloadTier(), 2);
+    r.radio.overload = false;
+    CHECK(stays(800));                                // settled, then a whole hold
+    CHECK(r.radio.rfSamples > 0);
+    SAME(r.radio.rfDuring(0), 0);
+    moves(+1, 3000);
+    CHECK(stays(700));                                // and not at the acquire's pace
+    receiving();
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     qputenv("QT_QPA_PLATFORM", "offscreen");
@@ -2899,6 +2980,7 @@ int main(int argc, char **argv) {
     else if (c == "lock-order") lockOrder(r);
     else if (c == "typing-again") typingAgain(r);
     else if (c == "host-keyed") hostKeyed(r);
+    else if (c.rfind("lna-", 0) == 0) autoLna(r, c.substr(4));
     else return 2;
 
     std::printf("cw_protection %s: %d checks, %d failed\n", argv[1], checks, failures);

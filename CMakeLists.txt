@@ -1992,7 +1992,8 @@ if(APPLE)
             tx-off-reconnect tx-off-silent startup-inhibit other-locks
             tx-off-early p2-tx-off p2-refused host-keyed
             connect-frames end-tx-off end-inhibit end-trip end-limit
-            held-stopped stuck-held live-key foot-bounces lock-order typing-again)
+            held-stopped stuck-held live-key foot-bounces lock-order typing-again
+            lna-receive lna-text lna-key lna-mox lna-tune)
         string(REPLACE "-" "_" _name "${_case}")
         add_test(NAME cw_protection_${_name} COMMAND test_cw_protection ${_case})
         set_tests_properties(cw_protection_${_name} PROPERTIES TIMEOUT 120)

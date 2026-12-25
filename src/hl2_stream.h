@@ -2488,7 +2488,11 @@ private:
     // arrives (no -1 sentinel; the formulas natively cope with
     // raw=0 → quiet temp/voltage rather than NaN).
     int                  adcOverloadTier_ = 0;
-    int                  overloadLevel_  = 0;      // 0..5 confirm accumulator
+    int                  overloadLevel_  = 0;      // 0..5 confirm accumulator, for the lamp
+    int                  autoLnaLevel_   = 0;      // the same, but 0 during and just after TX
+    // The radio's overload flags go on for 0.5 to 0.8 s after key-up.
+    static constexpr int kAutoLnaSettleMs = 1000;
+    QElapsedTimer        autoLnaSettle_;           // since anything was last keyed
     bool                 autoLnaEnabled_ = false;
     // Reference `_band_change`: set on band select and on auto-enable,
     // cleared by the first confirmed overload.  While set, the creep
