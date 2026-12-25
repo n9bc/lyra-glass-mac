@@ -85,14 +85,19 @@ set -e
 cd ~/lyra-glass-mac
 cmake --build build --target test_wx_metar test_rx_spectrum_window test_cw_protection test_tx_rules test_tx_keying_limit test_mcp_tx_guard \
     test_cw_keyer_timing test_hover_listen test_tune_drive_limits test_first_control_frames
-# These measure milliseconds. macOS delays the timers of background programs, and GitHub seems to run
-# its jobs as one, so here they are only shown. They are run for real on an ordinary Mac.
-TIMING='^(cw_protection_(text_timing|busy_end)|cw_keyer_timing)$'
-echo "#### timing tests, for information"
-ctest --test-dir build --output-on-failure --no-tests=error -R "$TIMING" || echo "#### timing tests: not all passed here"
-echo "#### all the other tests"
-ctest --test-dir build --repeat until-pass:4 --output-on-failure --no-tests=error -E "$TIMING" \
-    -R '^(wx_metar|rx_spectrum_window|cw_protection_.*|tx_rules|tx_keying_limit|mcp_tx_guard|hover_listen|tune_drive_limits.*|first_control_frames)$'
+# A test may be tried again, but never in silence: whatever failed once is listed and flagged on the run's page.
+set +e
+ctest --test-dir build --repeat until-pass:4 --output-on-failure --no-tests=error \
+    -R '^(wx_metar|rx_spectrum_window|cw_protection_.*|cw_keyer_timing|tx_rules|tx_keying_limit|mcp_tx_guard|hover_listen|tune_drive_limits.*|first_control_frames)$' \
+    > ~/ctest.log 2>&1
+RESULT=$?
+set -e
+cat ~/ctest.log
+echo "#### failed at least once, with the number of failed tries:"
+sed -nE 's/.*Test +#[0-9]+: ([A-Za-z0-9_]+) .*\*\*\*.*/\1/p' ~/ctest.log | sort | uniq -c | while read -r TIMES NAME; do
+    echo "$NAME $TIMES"; echo "::warning::$NAME failed $TIMES of up to 4 tries"
+done
+[[ $RESULT == 0 ]]
 cd Observatory
 swift test --filter 'FirstRunSetup|UpdateCheck|WhatsWrong|HoverListen|ControlsWiring|WindowFrameRules|Lightning'
 T
