@@ -197,6 +197,8 @@ struct EngineState: Equatable, Sendable {
         var noiseFloorEnabled = true
         var noiseFloorRGB: UInt32 = 0x78C88C
         var cursorReadout = true
+        /// WdspEngine.hoverHeard: the run that sounds, 0 for none.
+        var hoverRun: UInt32 = 0
         /// Label the strongest passband peaks with their audio frequency and dB
         /// (Prefs.peakShowAudioHz / peakShowDb), in peakRGB (Prefs.peakColor, 0xRRGGBB).
         var peakShowAudioHz = false

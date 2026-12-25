@@ -93,6 +93,10 @@ void send_pa_frame(int copies);
 
 // The PA frame goes first in the next two datagrams (one can be lost); in the round
 // robin it can be 25 ms away.  The round robin itself loses nothing.
+//
+// The composer does the same by itself as the key of software CW closes, for a TX
+// frequency or a drive that the radio may not have yet.  With both, the frequency
+// begins the datagram and the PA frame is its second one, unless the PA goes off.
 void send_pa_frame_next();
 
 // ===== Setter surface (§4a-scope, §1-C Stage 4F.2: free functions) =====

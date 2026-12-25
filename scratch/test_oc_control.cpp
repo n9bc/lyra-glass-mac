@@ -490,6 +490,48 @@ int main() {
         CHECK_EQ(OcControl::rowForHz(3'900'000), B80);
     }
 
+    // ---- table() / setTable(): everything an edit can change comes back ----
+    {
+        OcControl oc;
+        const auto bitsOf = [&oc] {
+            std::string s;
+            for (int row = 0; row < oc.nRows(); ++row)
+                for (bool tx : {false, true})
+                    for (bool tune : {false, true})
+                        for (bool pa : {false, true})
+                            s += std::to_string(int(oc.compute(row, row, tx, tune, false, pa))) + ' ';
+            for (int slot = 0; slot < 4; ++slot)
+                for (bool tx : {false, true})
+                    s += std::to_string(int(oc.computeXvtr(slot, tx, false, false, false))) + ' ';
+            return s;
+        };
+        oc.setRxMaskA(B20, 0x48);
+        oc.setTxMaskA(B20, 0x08);
+        oc.setRxMaskB(B20, 0x11);
+        oc.setTxMaskB(B20, 0x22);
+        const auto kept = oc.table();
+        const std::string before = bitsOf();
+        const auto back = [&](const char *what) {
+            if (bitsOf() == before) {
+                std::fprintf(stderr, "FAIL %s changes nothing here\n", what);
+                ++g_fail;
+            }
+            oc.setTable(kept);
+            if (bitsOf() != before) {
+                std::fprintf(stderr, "FAIL %s doesn't come back\n", what);
+                ++g_fail;
+            }
+        };
+        oc.setRxMaskA(B20, 0x01);                      back("receive row");
+        oc.setTxMaskA(B20, 0x01);                      back("transmit row");
+        oc.setRxMaskXvtr(1, 0x04);                     back("transverter receive row");
+        oc.setTxMaskXvtr(1, 0x04);                     back("transverter transmit row");
+        oc.setRxPinPa(0, 4, true);                     back("PA on receive");
+        oc.setTxPinPa(0, 4, true);                     back("PA on transmit");
+        oc.setTxPinAction(0, 4, TxPinAction::Tune);    back("transmit action");
+        oc.setSplitPins(true);                         back("split pins");
+    }
+
     if (g_fail == 0) {
         std::printf("test_oc_control: ALL PASS\n");
         return 0;

@@ -2,10 +2,15 @@
 
 #include "CwKeyer.h"
 
+#include "platform/thread_priority.h"
+
+#include <QDebug>
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstring>
+#include <utility>
 
 namespace lyra::tx {
 
@@ -42,15 +47,37 @@ void CwKeyer::emitTextLocked() {
     onTextFn_(committedText_, pend);
 }
 
-void CwKeyer::send(const std::string& text, int wpm, int weightPct) {
-    auto elems = cwTextToElements(text, wpm, weightPct);
-    if (elems.empty())
-        return;
+bool CwKeyer::send(const std::string& text, int wpm, int weightPct, Gap before,
+                   const void* owner) {
+    PendingChar msg;
+    msg.owner = owner;
+    msg.kind  = PendingChar::Kind::Whole;
+    msg.wpm   = wpm;
+    msg.elems = cwTextToElements(text, wpm, weightPct);
+    if (msg.elems.empty())
+        return false;
+    // The list has no gap for a space at its start (at its end it does).
+    msg.before = std::isspace(static_cast<unsigned char>(text.front())) ? Gap::Word : before;
     {
         std::lock_guard<std::mutex> lk(m_);
         if (stop_)
+            return false;
+        pending_.push_back(std::move(msg));
+    }
+    cv_.notify_all();
+    return true;
+}
+
+void CwKeyer::space(int wpm, const void* owner) {
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        if (stop_ || (pending_.empty() && (!inRun_ || abort_)))
             return;
-        queue_.insert(queue_.end(), elems.begin(), elems.end());
+        PendingChar gap;
+        gap.kind = PendingChar::Kind::Whole;
+        gap.wpm  = wpm;
+        gap.owner = owner;
+        pending_.push_back(std::move(gap));
     }
     cv_.notify_all();
 }
@@ -68,9 +95,15 @@ void CwKeyer::pushChar(char c, int wpm, int weightPct) {
 
 bool CwKeyer::backspacePending() {
     std::lock_guard<std::mutex> lk(m_);
-    if (pending_.empty())
+    // The last letter, past the messages behind it.
+    const auto last = std::find_if(pending_.rbegin(), pending_.rend(), [](const PendingChar& pc) {
+        return pc.kind == PendingChar::Kind::Letter; });
+    if (last == pending_.rend())
         return false;                       // nothing editable — the tail is on the air
-    pending_.pop_back();
+    const auto next = pending_.erase(std::next(last).base());
+    // The last letter of a queued message: the gap before it goes with it.
+    if (next != pending_.begin() && std::prev(next)->kind == PendingChar::Kind::Join)
+        pending_.erase(std::prev(next));
     emitTextLocked();
     return true;
 }
@@ -99,7 +132,36 @@ void CwKeyer::abort() {
     cv_.notify_all();
 }
 
+void CwKeyer::dropFrom(const void* owner) {
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        const auto theirs = std::remove_if(pending_.begin(), pending_.end(),
+            [owner](const PendingChar& pc) { return pc.owner == owner; });
+        if (theirs != pending_.end()) {
+            pending_.erase(theirs, pending_.end());
+            if (std::none_of(pending_.begin(), pending_.end(),
+                             [](const PendingChar& pc) { return pc.callsign; })) {
+                callSent_.clear();
+                callWindowDone_ = true;
+            }
+            emitTextLocked();
+        }
+        if (inRun_ && airOwner_ == owner) {
+            queue_.clear();
+            cut_ = true;                    // the element that is going is out of the list
+        }
+    }
+    cv_.notify_all();
+}
+
 void CwKeyer::run() {
+    // An ordinary thread wakes up to 5 ms late for an edge on an idle Mac, and later
+    // on a busy one.  The work at an edge is far less than the 0.6 ms that a 5 ms
+    // period asks for.  While this thread waits for m_, macOS lends whoever holds it
+    // a higher priority.  Does nothing on Windows.
+    if (!lyra::platform::promoteCurrentThreadToRealTime(5'000'000))
+        qWarning("CW keyer: %s, so its timing can be some ms off",
+                 lyra::platform::realTimeSchedulingStatus());
     std::unique_lock<std::mutex> lk(m_);
     for (;;) {
         // Idle: wait for work (or shutdown).
@@ -116,7 +178,17 @@ void CwKeyer::run() {
         bool typeAhead = false;             // ≥1 staged char committed this run → bridge applies
         bool runFirst  = true;              // no leading gap before the run's first mark
         bool wordGap   = false;             // next committed char uses inter-word (7·dit) gap
+        bool keyed     = false;             // something was keyed: a message behind it needs a gap
+        bool gapPlayed = false;             // and that ended with a word gap of its own
+        bool afterWhole = false;            // and it was a message, not a letter
+        bool rested    = false;             // held since `restFrom`: that much of the gap is over
+        auto restFrom  = clock::now();
         int  lastWpm   = 20;                // WPM of the last committed char (bridge length)
+
+        inRun_ = true;
+        airOwner_ = nullptr;
+        cut_   = false;
+        cv_.wait(lk, [this] { return !held_ || abort_ || stop_; });
 
         lk.unlock();
         if (onStateFn_) onStateFn_(true);
@@ -125,6 +197,13 @@ void CwKeyer::run() {
 
         // Absolute-deadline element walk (jitter does not accumulate).
         auto deadline = clock::now();
+        // What is left of a message's gap, after a rest in terminal mode.
+        const auto gapLeft = [&](int gapUs) {
+            if (rested)
+                gapUs -= static_cast<int>(std::min<long long>(gapUs,
+                    std::chrono::duration_cast<std::chrono::microseconds>(deadline - restFrom).count()));
+            return gapUs;
+        };
         for (;;) {
             if (abort_ || stop_)
                 break;
@@ -139,6 +218,11 @@ void CwKeyer::run() {
                 lk.lock();
                 if (abort_ || stop_)
                     break;
+                if (std::exchange(cut_, false)) {   // what is behind it is spaced from here
+                    deadline  = clock::now();
+                    gapPlayed = false;
+                    rested    = false;
+                }
 
                 if (!pending_.empty()) {
                     // Commit one staged character → elements.  This is
@@ -146,6 +230,30 @@ void CwKeyer::run() {
                     // on-the-air (CWX kbufnew → element fifo).
                     PendingChar pc = pending_.front();
                     pending_.pop_front();
+                    airOwner_ = pc.owner;
+                    if (pc.kind == PendingChar::Kind::Join) {
+                        if (keyed) {
+                            wordGap  = true;
+                            runFirst = false;
+                        }
+                        continue;
+                    }
+                    if (pc.kind == PendingChar::Kind::Whole) {
+                        const int gapUs = !keyed || gapPlayed ? 0
+                            : gapLeft((wordGap || pc.before == Gap::Word ? 7 : 3) * cwDitUs(pc.wpm));
+                        if (gapUs > 0)
+                            queue_.push_back({false, gapUs});
+                        queue_.insert(queue_.end(), pc.elems.begin(), pc.elems.end());
+                        gapPlayed = pc.elems.empty() || !pc.elems.back().key;
+                        if (!pc.elems.empty()) {
+                            keyed      = true;
+                            afterWhole = true;
+                            runFirst   = false;    // a letter typed behind it is spaced
+                        }
+                        wordGap   = false;
+                        rested    = false;
+                        continue;
+                    }
                     typeAhead = true;
                     lastWpm   = pc.wpm;
                     committedText_ += pc.glyph;
@@ -168,10 +276,18 @@ void CwKeyer::run() {
                     }
 
                     const int ditUs = cwDitUs(pc.wpm);
-                    const int gapUs = runFirst ? 0
-                                    : (pc.prosign ? 1 : (wordGap ? 7 : 3)) * ditUs;
-                    wordGap  = false;
-                    runFirst = false;
+                    int gapUs = runFirst ? 0
+                              : (pc.prosign ? 1 : (wordGap ? 7 : 3)) * ditUs;
+                    if (gapPlayed)
+                        gapUs = 0;
+                    else if (afterWhole || (pc.queued && wordGap))
+                        gapUs = gapLeft(gapUs);
+                    afterWhole = false;
+                    wordGap   = false;
+                    runFirst  = false;
+                    gapPlayed = false;
+                    rested    = false;
+                    keyed     = true;
                     if (gapUs > 0)
                         queue_.push_back({false, gapUs});   // key already released above
                     const std::string body = (pc.glyph.size() > 1)
@@ -195,6 +311,10 @@ void CwKeyer::run() {
                     }
                     if (abort_ || stop_ || !holdAfter_)
                         break;
+                    if (!rested) {
+                        rested   = true;
+                        restFrom = deadline;
+                    }
                     if (!queue_.empty() || !pending_.empty()) {
                         holdAnnounced_ = false;
                         deadline = clock::now();
@@ -251,10 +371,11 @@ void CwKeyer::run() {
 
             deadline += std::chrono::microseconds(e.durationUs);
             // Interruptible hold until this element's deadline.
-            cv_.wait_until(lk, deadline, [this] { return abort_ || stop_; });
+            cv_.wait_until(lk, deadline, [this] { return abort_ || stop_ || cut_; });
         }
 
         const bool aborted = abort_ || stop_;
+        inRun_ = false;
         lk.unlock();
         keyFn_(false);                      // ensure key released
         pttFn_(false);                      // drop cwx_ptt (gateware hang covers tail)
@@ -265,9 +386,9 @@ void CwKeyer::run() {
         abort_ = false;
         if (aborted) {
             // abort() already flushed queue_/pending_/committedText_ and
-            // emitted the empty line; just make sure nothing lingers.
+            // emitted the empty line.  What is pending now came after it, and
+            // starts a run of its own.
             queue_.clear();
-            pending_.clear();
             committedText_.clear();
         } else if (pending_.empty()) {
             // Clean drain, nothing waiting — the type-ahead line is spent
@@ -283,6 +404,14 @@ void CwKeyer::run() {
         if (stop_)
             return;
     }
+}
+
+void CwKeyer::setHeld(bool on) {
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        held_ = on;
+    }
+    cv_.notify_all();
 }
 
 void CwKeyer::setHoldAfter(bool on) {
@@ -351,7 +480,8 @@ CwKeyer::parseAtoms(const std::string& text, bool callsign,
 }
 
 void CwKeyer::queueMessage(const std::string& prefix, const std::string& call,
-                           const std::string& suffix, int wpm, int weightPct) {
+                           const std::string& suffix, int wpm, int weightPct,
+                           const void* owner) {
     auto pre  = parseAtoms(prefix, false, wpm, weightPct);
     auto mid  = parseAtoms(call,   true,  wpm, weightPct);
     auto post = parseAtoms(suffix, false, wpm, weightPct);
@@ -359,6 +489,17 @@ void CwKeyer::queueMessage(const std::string& prefix, const std::string& call,
         std::lock_guard<std::mutex> lk(m_);
         if (stop_)
             return;
+        for (auto* part : {&pre, &mid, &post})
+            for (auto& pc : *part) {
+                pc.queued = true;
+                pc.owner  = owner;
+            }
+        if (!pre.empty() || !mid.empty() || !post.empty()) {
+            PendingChar join;
+            join.kind = PendingChar::Kind::Join;
+            join.owner = owner;
+            pending_.push_back(std::move(join));
+        }
         for (auto& pc : pending_)
             pc.callsign = false;
         callSent_.clear();
@@ -373,6 +514,8 @@ void CwKeyer::queueMessage(const std::string& prefix, const std::string& call,
 
 bool CwKeyer::correctCall(const std::string& call, int wpm, int weightPct) {
     auto neu = parseAtoms(call, true, wpm, weightPct);
+    for (auto& pc : neu)
+        pc.queued = true;
     std::string want;
     for (const auto& a : neu) want += a.glyph;
     auto up = [](std::string s) {
@@ -392,6 +535,8 @@ bool CwKeyer::correctCall(const std::string& call, int wpm, int weightPct) {
         }
         if (!found)
             return false;
+        for (auto& pc : neu)
+            pc.owner = pending_[idx].owner;     // still that message
         const std::string sent = up(callSent_);
         const std::string w = up(want);
         if (!sent.empty()) {

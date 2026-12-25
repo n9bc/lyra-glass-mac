@@ -353,6 +353,7 @@ final class MockRadioBackend: RadioBackend {
         case .toggleRecording:
             s.session.recordingElapsed = s.session.recordingElapsed == nil ? 0 : nil
         case .setZeroBeat(let on): s.session.zeroBeat.on = on
+        case .setHoverListen, .startHoverListen, .moveHoverListen, .stopHoverListen: break   // no audio here
         }
         refreshOverlays(&s)
         return s

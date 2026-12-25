@@ -651,10 +651,12 @@ void Prefs::setTuneDriveMode(int v) {
 
 void Prefs::setTuneDrivePct(int v) {
     v = std::clamp(v, 0, 100);
-    if (v == tuneDrivePct_) return;
-    tuneDrivePct_ = v;
-    QSettings().setValue(kTuneDrivePct, v);
-    emit tuneDrivePctChanged();
+    if (v != tuneDrivePct_) {
+        tuneDrivePct_ = v;
+        QSettings().setValue(kTuneDrivePct, v);
+        emit tuneDrivePctChanged();
+    }
+    emit tuneDrivePctSet();
 }
 
 void Prefs::setFixedTuneDrivePct(int v) {

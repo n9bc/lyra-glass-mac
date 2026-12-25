@@ -42,7 +42,7 @@ NSWindow *lyra_show_observatory_window(LyraEngineFacade *facade)
     [GlassHost startWithFacade:facade hub:hub];
     [hub setContentSize:NSMakeSize(1124, 666)];
     [hub center];
-    [hub setFrameAutosaveName:@"LyraGlassHub"];
+    [GlassHost restoreFrameOf:hub name:@"LyraGlassHub"];
     [hub makeKeyAndOrderFront:nil];
     return hub;
 }

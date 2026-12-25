@@ -23,6 +23,7 @@
 #include <QObject>
 #include <QVector>
 
+#include <array>
 #include <cstdint>
 
 namespace lyra::oc {
@@ -132,6 +133,17 @@ public:
     int     rxABitMask() const     { return rxABitMask_; }
     Family  family() const         { return family_; }
     int     nBands() const         { return nBands_; }
+
+    // Everything compute() works from, to compare with another or to put back.
+    struct Table {
+        QVector<quint8> rxA, txA, rxB, txB, rxXvtr, txXvtr;
+        std::array<std::array<TxPinAction, kPins>, kGroups> txPinAction{};
+        std::array<std::array<bool, kPins>, kGroups> txPinPa{}, rxPinPa{};
+        bool splitPins  = false;
+        int  rxABitMask = 0x0f;
+    };
+    Table table() const;
+    void  setTable(const Table &t);
 
     // ---- the emit choke ----------------------------------------------------
     // Pure port of Penny.UpdateExtCtrl (raw byte select + adjustForTX/RX +

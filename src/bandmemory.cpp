@@ -9,6 +9,8 @@
 
 #include <QSettings>
 
+#include <utility>
+
 namespace lyra::ui {
 
 namespace {
@@ -22,6 +24,22 @@ QString bandMemPfx() {
 BandMemory::BandMemory(Prefs *prefs, lyra::ipc::HL2Stream *stream,
                        QObject *parent)
     : QObject(parent), prefs_(prefs), stream_(stream) {
+    dueTimer_.setInterval(5);
+    connect(&dueTimer_, &QTimer::timeout, this, &BandMemory::applyDueDrive);
+    if (stream_) {
+        // At once after MOX, so that the slider shows it before the next key-down.  In
+        // split one that comes sooner goes out with what it shows, and this waits for its end.
+        connect(stream_, &lyra::ipc::HL2Stream::moxActiveChanged, this, [this](bool on) {
+            if (!on && dueTimer_.isActive()) QTimer::singleShot(0, this, &BandMemory::applyDueDrive);
+        });
+        // The next carrier may follow in a few milliseconds, or be another band's now.
+        const auto look = [this] { if (dueTimer_.isActive()) applyDueDrive(); };
+        connect(stream_, &lyra::ipc::HL2Stream::carrierDown, this, look);
+        connect(stream_, &lyra::ipc::HL2Stream::moxIntentPulse, this, look);
+        connect(stream_, &lyra::ipc::HL2Stream::splitEnabledChanged, this, look);
+        connect(stream_, &lyra::ipc::HL2Stream::rptActiveChanged, this, look);
+        connect(stream_, &lyra::ipc::HL2Stream::vfoBHzChanged, this, look);
+    }
     if (stream_) {
         connect(stream_, &lyra::ipc::HL2Stream::rx1FreqChanged,
                 this, &BandMemory::onFreqChanged);
@@ -37,12 +55,6 @@ BandMemory::BandMemory(Prefs *prefs, lyra::ipc::HL2Stream *stream,
                         bandMemPfx() + currentBand_ +
                         QStringLiteral("/lna"), db);
                 });
-        // Task #27 — per-band TX drive memory.  Save the current band's
-        // drive whenever the operator changes it (UI tx panel) so a
-        // future return to this band restores their per-band setting.
-        // applying_ guards out the change WE make while restoring.  No
-        // lnaSetByOperator-equivalent distinction is needed here because
-        // there's no Auto-drive that roams; every set is the operator.
         connect(stream_, &lyra::ipc::HL2Stream::autoLnaChanged, this,
                 [this]() {
                     if (applying_ || currentBand_.isEmpty() || !stream_)
@@ -60,8 +72,15 @@ BandMemory::BandMemory(Prefs *prefs, lyra::ipc::HL2Stream *stream,
                         QStringLiteral("/rxPort"),
                         stream_->hl2RxPort() == 2 ? 2 : 0);
                 });
-        connect(stream_, &lyra::ipc::HL2Stream::txDriveLevelChanged, this,
+        // Task #27 — per-band TX drive memory.  Save the current band's
+        // drive whenever the operator changes it (UI tx panel) so a
+        // future return to this band restores their per-band setting.
+        // applying_ guards out the change WE make while restoring.  Not
+        // txDriveLevelChanged: that also fires when the SWR or watts
+        // protection folds the drive.
+        connect(stream_, &lyra::ipc::HL2Stream::txDriveSetByOperator, this,
                 [this](int level) {
+                    if (!applying_) dueDrive_.reset();
                     if (applying_ || currentBand_.isEmpty()) return;
                     QSettings().setValue(
                         bandMemPfx() + currentBand_ +
@@ -84,9 +103,12 @@ BandMemory::BandMemory(Prefs *prefs, lyra::ipc::HL2Stream *stream,
         // 5W on 10m, so each band gets its own remembered value.
         // Focused lambda writes only the tuneDrive key (the saveCurrent
         // path would re-write the 4 panadapter keys unnecessarily on
-        // every drive nudge).
-        connect(prefs_, &Prefs::tuneDrivePctChanged, this,
+        // every drive nudge).  Set, not changed: the same value again
+        // counts too, against a band's that waits.  Not from TCI, which
+        // doesn't set that.
+        connect(prefs_, &Prefs::tuneDrivePctSet, this,
                 [this]() {
+                    if (!applying_) dueTune_.reset();
                     if (applying_ || currentBand_.isEmpty()) return;
                     QSettings().setValue(
                         bandMemPfx() + currentBand_ +
@@ -335,6 +357,30 @@ void BandMemory::saveCurrent() {
     s.setValue(p + QStringLiteral("wfMax"), prefs_->waterfallDbMax());
 }
 
+bool BandMemory::txMoved() const {
+    // Without split, and with the repeater shift, VFO A is what transmits.
+    return !stream_->splitEnabled() || stream_->rptActive()
+        || dueTxBand_ != bandNameFor(int(stream_->vfoBHz()));
+}
+
+void BandMemory::applyDueDrive() {
+    // Where only receive has moved, a pause between CW words is not yet the end.
+    if (stream_ && (dueDrive_ || dueTune_)
+        && (txMoved() ? stream_->carrierPossible() : stream_->sending())) {
+        dueTimer_.start();
+        return;
+    }
+    dueTimer_.stop();
+    // Under the applying_ guard, so the save callbacks above don't re-write
+    // what we just restored.
+    applying_ = true;
+    if (const auto drive = std::exchange(dueDrive_, std::nullopt); drive && stream_)
+        stream_->setTxDriveLevel(*drive);
+    if (const auto tune = std::exchange(dueTune_, std::nullopt); tune && prefs_)
+        prefs_->setTuneDrivePct(*tune);
+    applying_ = false;
+}
+
 void BandMemory::applyBand(const QString &band) {
     if (!prefs_) return;
     QSettings s;
@@ -372,15 +418,12 @@ void BandMemory::applyBand(const QString &band) {
     //                           hasn't yet validated — accidental full-
     //                           blast keying is the explicit failure case
     //                           this task addresses).
-    // Either way we go through setTxDriveLevel under the applying_ guard
-    // so the save callback above doesn't re-write what we just restored.
     if (stream_) {
-        applying_ = true;
-        const int restored = s.contains(p + QStringLiteral("txDrive"))
+        if (!stream_->splitEnabled()) dueTxBand_.reset();
+        else if (!dueDrive_ && !dueTune_) dueTxBand_ = bandNameFor(int(stream_->vfoBHz()));
+        dueDrive_ = s.contains(p + QStringLiteral("txDrive"))
             ? s.value(p + QStringLiteral("txDrive")).toInt()
             : 0;
-        stream_->setTxDriveLevel(restored);
-        applying_ = false;
     }
     // Task #74 follow-up — per-band TUN drive restore.  Stored value
     // present → restore (the operator's per-band-tuned amp / tuner
@@ -389,15 +432,11 @@ void BandMemory::applyBand(const QString &band) {
     // tuneDrive only takes effect when the operator opts into separate
     // tune drive AND presses TUN, both deliberate gestures, so the
     // unattended-keying failure mode the txDrive=0 fail-safe addresses
-    // doesn't apply here.  applying_ guards the live-save callback.
-    if (prefs_) {
-        applying_ = true;
-        const int restoredTune = s.contains(p + QStringLiteral("tuneDrive"))
-            ? s.value(p + QStringLiteral("tuneDrive")).toInt()
-            : prefs_->tuneDrivePct();
-        prefs_->setTuneDrivePct(restoredTune);
-        applying_ = false;
-    }
+    // doesn't apply here.
+    dueTune_ = s.contains(p + QStringLiteral("tuneDrive"))
+        ? s.value(p + QStringLiteral("tuneDrive")).toInt()
+        : prefs_->tuneDrivePct();
+    applyDueDrive();
     if (!s.contains(p + QStringLiteral("mode"))) {
         // Never configured: apply the band's default mode (band-appropriate
         // — LSB on 40m, AM on broadcast/CB), leaving dB ranges global.

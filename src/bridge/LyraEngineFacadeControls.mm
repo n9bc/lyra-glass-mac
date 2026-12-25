@@ -579,6 +579,26 @@ bool isRefusedPress(const QString &line)
     if (WdspEngine *we = [self engineDsp]) we->setZeroBeatEnabled(on);
 }
 
+- (void)setHoverListenOn:(BOOL)on
+{
+    if (WdspEngine *we = [self engineDsp]) we->setHoverListenEnabled(on);
+}
+
+- (void)startHoverListenRx2:(BOOL)rx2 offsetHz:(double)hz run:(uint32_t)run
+{
+    if (WdspEngine *we = [self engineDsp]) we->startHoverListen(rx2, hz, run);
+}
+
+- (void)moveHoverListenToOffsetHz:(double)hz
+{
+    if (WdspEngine *we = [self engineDsp]) we->moveHoverListen(hz);
+}
+
+- (void)stopHoverListenRun:(uint32_t)run
+{
+    if (WdspEngine *we = [self engineDsp]) we->endHoverListen(run);
+}
+
 #pragma mark Transmit (TxController)
 
 - (void)txPress:(NSString *)press

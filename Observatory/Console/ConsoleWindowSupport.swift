@@ -41,6 +41,21 @@ enum WindowFrameRules {
             : min(max(frame.minY, visible.minY), visible.maxY - height)
         return CGRect(x: x, y: y, width: width, height: height)
     }
+
+    /// The window frame in a string saved by AppKit's frame autosave: its first four numbers (the next
+    /// four are the screen). Nil when they can't be read or give no size.
+    nonisolated static func autosavedFrame(_ string: String) -> CGRect? {
+        let numbers = string.split(separator: " ").prefix(4).map { Double($0) ?? .nan }
+        guard numbers.count == 4, numbers.allSatisfy(\.isFinite), numbers[2] > 0, numbers[3] > 0 else { return nil }
+        return CGRect(x: numbers[0], y: numbers[1], width: numbers[2], height: numbers[3])
+    }
+
+    /// Where a window saved by AppKit's frame autosave goes: on the screen holding most of it, or on the
+    /// primary screen (the first of `visibles`) when that one is gone. Nil when there is nothing to restore.
+    nonisolated static func restoredFrame(_ saved: String?, among visibles: [CGRect], minSize: CGSize) -> CGRect? {
+        guard let frame = saved.flatMap(autosavedFrame), !visibles.isEmpty else { return nil }
+        return clamp(frame, into: visibles[screenIndex(for: frame, among: visibles) ?? 0], minSize: minSize)
+    }
 }
 
 /// Suspends the spectrum pump while its window is not visible at all (fully covered, minimised or

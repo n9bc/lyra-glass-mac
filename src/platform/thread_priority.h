@@ -1,4 +1,4 @@
-// Lyra — real-time scheduling for the wire threads.
+// Lyra — real-time scheduling for the CW keyer's thread and the wire threads.
 //
 // The HL2 Protocol-1 wire path is cadence-critical: the EP2 writer must
 // hand the radio a datagram roughly every 2.6 ms, and the EP6 reader must
@@ -12,11 +12,12 @@
 // the kernel "this thread needs `computation` ns of CPU within every
 // `period` ns" and schedules it ahead of ordinary timeshare threads.
 //
-// NOT CURRENTLY WIRED: no thread calls this yet.  The MMCSS stand-ins in
-// win32_compat.h (and WDSP's shim) raise the ported threads to
-// QOS_CLASS_USER_INTERACTIVE instead, which carries no period/computation
-// contract for variable-length DSP work to overrun.  This helper is kept
-// for the wire threads should profiling show QoS alone misses cadence.
+// Only the software CW keyer (src/tx/CwKeyer.cpp) calls this, no wire
+// thread.  The MMCSS stand-ins in win32_compat.h (and WDSP's shim) raise
+// those and the DSP threads to QOS_CLASS_USER_INTERACTIVE instead, which
+// carries no period/computation contract for variable-length DSP work to
+// overrun.  This helper is kept for the wire threads should profiling show
+// QoS alone misses cadence.
 //
 // Call promoteCurrentThreadToRealTime() from inside the thread itself,
 // once, after it starts.  Failure is non-fatal and reported by the return

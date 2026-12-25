@@ -148,6 +148,18 @@ import SwiftUI
         }
     }
 
+    /// Saves the hub's place under `name` and puts it back where it was. AppKit saves it, but can bring back a
+    /// window saved on one screen squeezed onto another, so it is placed here instead.
+    @objc public static func restoreFrame(of hub: NSWindow, name: String) {
+        // Read first: AppKit restores its own way, and may save that, as soon as it has the name.
+        let saved = UserDefaults.standard.string(forKey: "NSWindow Frame \(name)")
+        hub.setFrameAutosaveName(name)
+        let least = hub.frameRect(forContentRect: CGRect(origin: .zero, size: hub.contentMinSize)).size
+        guard let frame = WindowFrameRules.restoredFrame(saved, among: NSScreen.screens.map(\.visibleFrame), minSize: least) else { return }
+        hub.setFrame(frame, display: false)
+        hub.saveFrame(usingName: name)
+    }
+
     /// Lyra's menus, with a View menu of cards in place of the console's, whose layouts Lyra Glass doesn't have.
     private static func installMenus() {
         menusAreDue = menuIsOpen
@@ -222,6 +234,7 @@ import SwiftUI
         help.keyEquivalent = "?"
         menu.addItem(help)
         menu.addItem(entry("Keyboard and Mouse", #selector(showHelp), "Keyboard and mouse"))
+        menu.addItem(entry(WhatsWrongWindow.title, #selector(showWhatsWrong)))
         return menu
     }
 
@@ -334,6 +347,7 @@ import SwiftUI
     }
     @objc private static func openGitHubPage() { NSWorkspace.shared.open(URL(string: "https://github.com/n9bc/lyra-glass-mac")!) }
     @objc private static func showHelp(_ item: NSMenuItem) { HelpWindow.show(topic: item.representedObject as? String) }
+    @objc private static func showWhatsWrong() { WhatsWrongWindow.show() }
     @objc private static func tidyCards(_ item: NSMenuItem) { GlassDesk.shared.tidy() }
 }
 

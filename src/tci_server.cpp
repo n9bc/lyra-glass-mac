@@ -20,6 +20,7 @@
 
 #include <QDateTime>
 #include <QRandomGenerator>
+#include <QScopeGuard>
 #include <QSettings>
 #include <QTimer>
 #include "net/WebSocket.h"
@@ -347,8 +348,17 @@ TciServer::TciServer(Prefs *prefs, lyra::ipc::HL2Stream *stream,
         // pump.  Keeps TCI-server state coherent with the real wire.
         connect(stream_, &lyra::ipc::HL2Stream::moxActiveChanged,
                 this, &TciServer::onMoxActiveChanged);
+        // Whose transmission it is: see stopWhatItStarted().
+        connect(stream_, &lyra::ipc::HL2Stream::moxIntentPulse, this, [this] {
+            if (!commandOf_) { keyOwner_ = nullptr; tuneOwner_ = nullptr; }
+            else if (!commandJoins_) keyOwner_ = commandOf_;
+        });
+        connect(stream_, &lyra::ipc::HL2Stream::moxActiveChanged, this, [this](bool on) {
+            if (!on && !stream_->moxRequested()) keyOwner_ = nullptr;
+        });
         connect(stream_, &lyra::ipc::HL2Stream::tuneEnabledChanged,
                 this, [this](bool on) {
+                    tuneOwner_ = on ? commandOf_ : nullptr;
                     broadcastNow(QStringLiteral("tune:0,%1").arg(
                         on ? QStringLiteral("true") : QStringLiteral("false")));
                 });
@@ -362,6 +372,7 @@ TciServer::TciServer(Prefs *prefs, lyra::ipc::HL2Stream *stream,
                 });
         connect(stream_, &lyra::ipc::HL2Stream::cwTerminalHoldDropped, this, [this] {
             cwTerminal_ = false;
+            cwTerminalOwner_ = nullptr;
             broadcastNow(QStringLiteral("cw_terminal:false"));
         });
     }
@@ -610,12 +621,7 @@ void TciServer::stop() {
         voiceSessionWs_ = nullptr;
         restoreVoiceLive();
     }
-    if (txAudioOwner_) {
-        txAudioOwner_ = nullptr;
-        if (!stream_ || !stream_->moxActive()) releaseTciAudioHold();
-        if (stream_)
-            stream_->requestMoxFromTci(false);
-    }
+    for (lyra::net::WebSocket *ws : std::as_const(clients_)) stopWhatItStarted(ws);
     lyra::tci::TciTxBridge::instance().clear();   // drop stale TX backlog (no replay next session)
     sensorsEnabled_ = false;
     txSensorsEnabled_ = false;
@@ -676,24 +682,8 @@ void TciServer::onClientDisconnected() {
     // path is still armed. Put the desk path back once nobody owns it.
     if (voiceLive_ && !voiceSessionWs_)
         restoreVoiceLive();
-    // Task #33 — release TX-audio ownership cleanly if the dropping
-    // client was the owner.  Drops in-flight TX_AUDIO_STREAM frames
-    // (binary handler gates on owner identity), stops the CHRONO
-    // pump, and releases MOX via the source-tagged wrapper.
-    if (ws == txAudioOwner_) {
-        txAudioOwner_ = nullptr;
-        chronoOutstanding_ = 0;
-        chronoTimer_->stop();
-        emit statusMessage(QStringLiteral(
-            "TCI: TX-audio ownership released (client disconnected)"));
-        if (!stream_ || !stream_->moxActive()) releaseTciAudioHold();
-        if (stream_)
-            stream_->requestMoxFromTci(false);
-        // TX-rip Phase 1 (Q2): R-H2 activeMicSource_ save/restore
-        // returns with the new TX DSP worker per
-        // docs/TX_ARCHITECTURAL_MAPPING.md §10.3.
-    }
     clients_.removeAll(ws);
+    stopWhatItStarted(ws);
     streams_.remove(ws);
     ws->deleteLater();
     if (clients_.isEmpty()) {
@@ -707,6 +697,41 @@ void TciServer::onClientDisconnected() {
     emit clientCountChanged(clients_.size());
 }
 
+void TciServer::stopWhatItStarted(lyra::net::WebSocket *ws) {
+    if (!ws) return;
+    if (txAudioOwner_ == ws)
+        emit statusMessage(QStringLiteral(
+            "TCI: TX-audio ownership released (client disconnected)"));
+    releaseTxFor(ws);
+    if (cwTerminalOwner_ == ws) {
+        dropCwTerminalKey();
+        broadcastNow(QStringLiteral("cw_terminal:false"));
+    }
+    if (stream_) stream_->dropCwFrom(ws);
+}
+
+// Task #33 — release TX-audio ownership cleanly if `ws` was the owner.  Drops
+// in-flight TX_AUDIO_STREAM frames (binary handler gates on owner identity) and
+// stops the CHRONO pump.  And unkeys what it keyed, with or without TCI audio.
+void TciServer::releaseTxFor(lyra::net::WebSocket *ws) {
+    const bool keyed = stream_ && stream_->moxRequested();
+    const bool itsOwn = keyed && keyOwner_ == ws;
+    if (txAudioOwner_ == ws) {
+        txAudioOwner_ = nullptr;
+        chronoOutstanding_ = 0;
+        chronoTimer_->stop();
+        // While its own over ends TX still hears it, and not the mic.  Anyone else's
+        // that goes on is the operator's mic again now.
+        if (!stream_ || !stream_->moxActive() || (keyed && !itsOwn)) releaseTciAudioHold();
+    }
+    if (itsOwn) {
+        keyOwner_ = nullptr;
+        stream_->requestMoxFromTci(false);
+    } else if (stream_ && tuneOwner_ == ws && stream_->tuneEnabled()) {
+        stream_->setTuneEnabled(false);     // put on in someone else's over
+    }
+}
+
 void TciServer::pruneDeadClients() {
     const int before = clients_.size();
     for (int i = clients_.size() - 1; i >= 0; --i) {
@@ -716,6 +741,7 @@ void TciServer::pruneDeadClients() {
             if (voiceLive_ && !voiceSessionWs_)
                 restoreVoiceLive();
             clients_.removeAt(i);
+            stopWhatItStarted(ws);
             streams_.remove(ws);
             if (ws) ws->deleteLater();
         }
@@ -1584,6 +1610,17 @@ void TciServer::onTextMessage(const QString &raw) {
     } else {
         cmd = msg.toUpper();
     }
+    if (cmd == QLatin1String("CW_MACROS") && args.size() >= 2) {
+        // Its spaces are word gaps, also those at the ends, cut off above: only
+        // what ends the line goes.
+        QString text = raw.mid(raw.indexOf(QLatin1Char(',')) + 1);
+        while (text.endsWith(QLatin1Char('\n')) || text.endsWith(QLatin1Char('\r'))) text.chop(1);
+        if (text.trimmed().endsWith(QLatin1Char(';'))) {
+            text.truncate(text.lastIndexOf(QLatin1Char(';')));
+            while (text.endsWith(QLatin1Char(';'))) text.chop(1);
+        }
+        args = {args[0], text};
+    }
     dispatch(ws, cmd, withoutRxSets(cmd, args));
 }
 
@@ -1683,12 +1720,7 @@ void TciServer::dropVoiceHold(lyra::net::WebSocket *ws) {
         // set, and that write was landing after the restore.
         voiceSessionWs_ = nullptr;
         restoreVoiceLive();
-        if (txAudioOwner_ == ws) {
-            txAudioOwner_ = nullptr;
-            chronoOutstanding_ = 0;
-            if (chronoTimer_) chronoTimer_->stop();
-            if (stream_) stream_->requestMoxFromTci(false);
-        }
+        releaseTxFor(ws);
     }
     if (ws) voiceHold_.remove(ws);
 }
@@ -1907,6 +1939,9 @@ QStringList TciServer::withoutRxSets(const QString &cmd, const QStringList &args
 void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
                          const QStringList &args) {
     const qint64 curHz = stream_ ? qint64(stream_->rx1FreqHz()) : 0;
+    commandOf_ = ws;
+    commandJoins_ = stream_ && stream_->moxRequested();
+    const auto done = qScopeGuard([this] { commandOf_ = nullptr; });
 
     // ── lifecycle ────────────────────────────────────────────────
     if (cmd == QStringLiteral("START")) {
@@ -2188,9 +2223,9 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
     // #105 CW-4 — host CW keying over TCI.  Verified against the EESDR TCI
     // protocol spec (docs/TCI Protocol.pdf §3.2) + Thetis TCIServer.cs +
     // SDRLogger+ (hamlog/main.py).  Routes into the CW-3 host keyer; no-op
-    // outside CW mode (HL2Stream::sendCw gates on txMode).  sendCw/abortCw
-    // are marshalled to the stream thread (both Q_INVOKABLE) so the keyer
-    // is only ever touched there — no race vs the QML console's sendCw.
+    // outside CW mode (HL2Stream::sendCw gates on txMode).  All of it is
+    // called straight away, on the thread this shares with the stream: queued,
+    // a macro came after the cw_msg behind it, and a stop waited its turn.
     //
     // Reserved-char un-escape (spec §3.2.1): clients replace : , ; in macro
     // text with ^ ~ * so they don't break protocol framing — convert back.
@@ -2211,8 +2246,7 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
         return;
     }
     if (cmd == QStringLiteral("CW_MACROS_STOP")) {         // immediate stop (spec §3.2.2)
-        if (stream_)
-            QMetaObject::invokeMethod(stream_, "abortCw", Qt::QueuedConnection);
+        if (stream_) stream_->abortCw();
         return;
     }
     if (cmd == QStringLiteral("CW_MACROS")) {
@@ -2222,10 +2256,7 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
         // prosign; < and > step the speed 5 WPM for the letters after them.
         if (stream_ && args.size() >= 2) {
             const QString text = cwUnescape(args.mid(1).join(QLatin1Char(',')));
-            if (!text.isEmpty())
-                QMetaObject::invokeMethod(stream_, "sendCw",
-                                          Qt::QueuedConnection,
-                                          Q_ARG(QString, text));
+            if (!text.isEmpty()) stream_->sendCwMacro(text, ws);
         }
         return;
     }
@@ -2256,7 +2287,7 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
             prefix += call;
         }
         const QString suffix = cwUnescape(args[3]);
-        stream_->cwQueueMessage(prefix, call, suffix);
+        stream_->cwQueueMessage(prefix, call, suffix, ws);
         return;
     }
     if (cmd == QStringLiteral("CW_TERMINAL")) {
@@ -2265,6 +2296,7 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
         // not chop the one on the air.
         if (!args.isEmpty()) {
             cwTerminal_ = parseBool(args[0]);
+            cwTerminalOwner_ = cwTerminal_ ? ws : nullptr;
             if (stream_) stream_->setCwTerminal(cwTerminal_);
         }
         broadcastNow(cwTerminal_ ? QStringLiteral("cw_terminal:true")
@@ -2417,8 +2449,8 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
         return;
     }
     // TUNE — same as the TX panel Tune button.  Parsed RX index is
-    // accepted (0 or 1); SET does not reply.  Query reports the TUN
-    // flag, not MOX.
+    // accepted (0 or 1); SET replies only when Tune is refused, that it
+    // is off.  Query reports the TUN flag, not MOX.
     if (cmd == QStringLiteral("TUNE")) {
         bool okc = false;
         (void)(args.size() >= 1 ? parseChannel(args[0], &okc) : -1);
@@ -2437,8 +2469,18 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
             // carrier armed for the next MOX.  Keys as Manual on the wire,
             // as the console's Tune button does.
             using lyra::engine::txrules::Source;
-            if (!stream_->keyDownAllowed(Source::Tci, true)) return;
-            stream_->setTuneEnabled(true);
+            // In an over of the operator's or another client's the carrier would
+            // take the place of what they send.  CW counts as theirs: nothing here
+            // says whose it is.
+            const bool itsOwn = keyOwner_ == ws && (stream_->moxRequested() || stream_->moxActive());
+            const bool others = stream_->sending() && !itsOwn;
+            if (others)
+                emit statusMessage(QStringLiteral("TCI: TUNE refused — somebody else is transmitting"));
+            if (others || !stream_->keyDownAllowed(Source::Tci, /*cw=*/false, /*tune=*/true)
+                || !stream_->setTuneEnabled(true)) {
+                sendTo(ws, QStringLiteral("tune:0,false"));
+                return;
+            }
             stream_->requestMox(true, lyra::ipc::HL2Stream::PttSource::Manual, Source::Tci);
         } else {
             stream_->requestMox(false);
@@ -2665,21 +2707,29 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
     // 2 args (rx,pct) = SET, 1 arg (rx) = GET (report, change nothing).  The
     // old `!args.isEmpty()` form treated a `drive:0` QUERY as "set drive 0%",
     // zeroing TX power.
+    // The value that shows, as the GET reports it, sets nothing: programs repeat
+    // what they see, and in BandMemory a set counts against a band's drive that waits.
+    // But not while folded: then what shows was never set, and the end of the fold
+    // would bring back the drive from before it.  Tune's percent shows no fold.
     if (cmd == QStringLiteral("DRIVE")) {
-        if (args.size() >= 2 && stream_) {
+        if (!stream_) return;
+        const int shown = qRound(stream_->txDriveLevel() * 100.0 / 255.0);
+        if (args.size() >= 2) {
             bool f = false; const int pct = args[1].toInt(&f);
-            if (f) stream_->setTxDriveLevel(
-                       qRound(qBound(0, pct, 100) * 255.0 / 100.0));
-        } else if (stream_) {
+            const int want = qBound(0, pct, stream_->maxDrivePct());   // more is held there anyway
+            if (f && (want != shown || stream_->driveFolded()))
+                stream_->setTxDriveLevel(qRound(want * 255.0 / 100.0));
+        } else {
             sendTo(ws, QStringLiteral("drive:0,%1")   // Thetis sendDrivePower: drive:<rx>,<pwr>
-                          .arg(qRound(stream_->txDriveLevel() * 100.0 / 255.0)));
+                          .arg(shown));
         }
         return;
     }
     if (cmd == QStringLiteral("TUNE_DRIVE")) {
         if (args.size() >= 2 && prefs_) {
             bool f = false; const int pct = args[1].toInt(&f);
-            if (f) prefs_->setTuneDrivePct(qBound(0, pct, 100));
+            const int want = qBound(0, pct, 100);
+            if (f && want != prefs_->tuneDrivePct()) prefs_->setTuneDrivePct(want);
         } else if (prefs_) {
             sendTo(ws, QStringLiteral("tune_drive:0,%1")  // Thetis sendTunePower: tune_drive:<rx>,<pwr>
                           .arg(prefs_->tuneDrivePct()));
@@ -2963,9 +3013,8 @@ void TciServer::syncSensorTimer() {
 void TciServer::dropCwTerminalKey() {
     if (!cwTerminal_) return;
     cwTerminal_ = false;
-    if (!stream_) return;
-    stream_->setCwTerminal(false);
-    stream_->abortCw();
+    cwTerminalOwner_ = nullptr;
+    if (stream_) stream_->setCwTerminal(false);   // what still goes out is not theirs
 }
 
 void TciServer::onSmeterTick() {

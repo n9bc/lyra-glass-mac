@@ -57,6 +57,8 @@ final class GlassDesk {
     static var shared: GlassDesk!
 
     let backend: any RadioBackend
+    /// For What's wrong?.
+    @ObservationIgnored let overload: OverloadFollower
     let keyer: KeyerStripModel
     /// One bridge for the one spectrum card, wherever it is, so its renderer always has the same source.
     @ObservationIgnored let spectrum: SpectrumBridge
@@ -108,6 +110,18 @@ final class GlassDesk {
     /// The spectrum's share of the Spectrum card; the waterfall has the rest.
     static let splits = 0.1 ... 0.9
     var split: Double { didSet { UserDefaults.standard.set(split, forKey: "split") } }
+    /// Hover to listen: resting the pointer on a signal plays it. Lyra's engine keeps no setting of its own for it.
+    var hoverListen = UserDefaults.standard.bool(forKey: "hoverListen") {
+        didSet {
+            UserDefaults.standard.set(hoverListen, forKey: "hoverListen")
+            backend.send(.setHoverListen(hoverListen))
+        }
+    }
+    /// Whether there is a live band to listen to: never on the air, nor while an old stretch of the band plays.
+    var canHoverListen: Bool {
+        let s = backend.snapshot
+        return hoverListen && s.connection.phase == .streaming && s.session.live == nil && !s.display.txKeyed
+    }
     /// The engine's stream object, for whether Tune or 2-Tone is what has the radio on the air; nil on sample data.
     @ObservationIgnored var stream: PanelObjectStore?
     /// Whether the radio said, when last scanned, that another program had it.
@@ -151,6 +165,7 @@ final class GlassDesk {
 
     init(backend: any RadioBackend, spectrumSource: any SpectrumSource, keyer: KeyerStripModel, terrainSource: (any TerrainAudioSource)?, displayStore: DisplayStore) {
         self.backend = backend
+        overload = OverloadFollower(backend)
         self.displayStore = displayStore
         terrain = terrainSource.map { TerrainFeed(source: $0, pace: .calm) }
         self.keyer = keyer
@@ -167,6 +182,7 @@ final class GlassDesk {
         let share = d.object(forKey: "split") as? Double ?? 0.55
         split = min(max(share, Self.splits.lowerBound), Self.splits.upperBound)
         places = d.data(forKey: "places").map(Self.savedPlaces) ?? [:]
+        if hoverListen { backend.send(.setHoverListen(true)) }
     }
 
     /// Saved as key, value, key, value. A card that no longer exists is skipped, keeping the others.

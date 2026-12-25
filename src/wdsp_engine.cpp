@@ -1383,6 +1383,7 @@ bool WdspEngine::openRx1()
 
     if (subWanted_)
         openRx2();
+    hoverFollowRx1_(true);
     return true;
 }
 
@@ -1391,6 +1392,7 @@ void WdspEngine::closeRx1()
     if (!opened_) {
         return;  // idempotent
     }
+    hoverFollowRx1_(false);
     closeRx2();
 
     const WdspApi &api = wdsp_->api();
@@ -1524,6 +1526,7 @@ void WdspEngine::recomputePassband()
 // (RXA setters are safe alongside fexchange0 — WDSP serializes internally).
 void WdspEngine::setRxShiftHz(double hz)
 {
+    rxShiftHz_.store(hz, std::memory_order_relaxed);
     if (!opened_ || !wdsp_) return;
     const WdspApi &api = wdsp_->api();
     if (!api.SetRXAShiftFreq || !api.SetRXAShiftRun) return;
@@ -1546,6 +1549,7 @@ void WdspEngine::applyModeFilter()
     if (!opened_) {
         return;   // applied on the next openRx1()
     }
+    stopHoverListen();   // it plays in the mode and filter it began with
     const WdspApi &api = wdsp_->api();
     if (api.SetRXAMode) {
         api.SetRXAMode(channel_, modeToWdsp(mode_));
@@ -1557,6 +1561,17 @@ void WdspEngine::applyModeFilter()
     if (api.RXASetPassband) {
         api.RXASetPassband(channel_, lo, hi);
     }
+}
+
+void WdspEngine::applyModeFilterTo_(int ch, const QString &mode, int bw)
+{
+    const WdspApi &api = wdsp_->api();
+    api.SetRXAMode(ch, modeToWdsp(mode));
+    double lo, hi;
+    computePassband(mode, bw, &lo, &hi);
+    api.RXASetPassband(ch, lo, hi);
+    if (api.RXASetMP)
+        api.RXASetMP(ch, dspFiltMp_[static_cast<int>(dspFamilyForMode(mode))][0] ? 1 : 0);
 }
 
 // ── #159 slim DSP — per-mode-family filter type (Linear / Low Latency) ─────
@@ -1912,6 +1927,7 @@ void WdspEngine::setBandwidth(int hz)
 void WdspEngine::setBandReplay(bool on)
 {
     if (on == bandReplay()) return;
+    stopHoverListen();
     liveMarkerHz_ = markerOffsetHz();
     livePassbandLowHz_  = passbandLowHz_;
     livePassbandHighHz_ = passbandHighHz_;
@@ -2539,6 +2555,7 @@ void WdspEngine::setVolumeRx2(double v)
 
 void WdspEngine::setMutedRx2(bool m)
 {
+    if (m && hoverSub_.load(std::memory_order_relaxed)) stopHoverListen();
     mutedRx2_.store(m, std::memory_order_relaxed);
     QSettings().setValue(QStringLiteral("audio/mutedRx2"), m);
     emit mutedRx2Changed();
@@ -2619,6 +2636,7 @@ void WdspEngine::applyTxMuted_(bool m)
         // Stop RX2 with RX1 on keydown (PS mixer garbage on DDC1 while keyed).
         wdsp_->api().SetChannelState(rx2Channel_, m ? 0 : 1, 0);
     }
+    if (m) stopHoverListen();
     // release: a reader that sees txMuted_ == false also sees the hold above.
     const bool prev = txMuted_.exchange(m, std::memory_order_release);
     if (prev != m) emit txMutedChanged();
@@ -2647,6 +2665,7 @@ void WdspEngine::setAutoMuteOnTx(bool on)
 
 void WdspEngine::setMuted(bool m)
 {
+    if (m && !hoverSub_.load(std::memory_order_relaxed)) stopHoverListen();
     muted_.store(m, std::memory_order_relaxed);
     QSettings().setValue(QStringLiteral("audio/muted"), m);
     emit mutedChanged();
@@ -2740,6 +2759,12 @@ bool WdspEngine::nnrAvailable() const
 void WdspEngine::pushAgcMode()
 {
     if (!opened_ || !wdsp_) return;
+    applyAgcMode_(channel_);
+    if (rx2Opened_) applyAgcMode_(rx2Channel_);
+}
+
+void WdspEngine::applyAgcMode_(int ch)
+{
     const WdspApi &api = wdsp_->api();
     if (!api.SetRXAAGCMode) return;
     int mode = kAgcModeMed;
@@ -2747,21 +2772,17 @@ void WdspEngine::pushAgcMode()
     else if (agcMode_ == QLatin1String("fast")) mode = kAgcModeFast;
     else if (agcMode_ == QLatin1String("slow")) mode = kAgcModeSlow;
     else                                        mode = kAgcModeMed;
-    auto apply = [&](int ch) {
-        api.SetRXAAGCMode(ch, mode);
-        if (api.SetRXAAGCFixed)
-            api.SetRXAAGCFixed(ch, kAgcFixedGainDb);
-        if (mode != kAgcModeOff) {
-            int decayMs = 250, hangMs = 0, hangThr = 100;
-            if (mode == kAgcModeFast)      { decayMs =  50; hangMs =    0; hangThr = 100; }
-            else if (mode == kAgcModeSlow) { decayMs = 500; hangMs = 1000; hangThr =   0; }
-            if (api.SetRXAAGCDecay)         api.SetRXAAGCDecay(ch, decayMs);
-            if (api.SetRXAAGCHang)          api.SetRXAAGCHang(ch, hangMs);
-            if (api.SetRXAAGCHangThreshold) api.SetRXAAGCHangThreshold(ch, hangThr);
-        }
-    };
-    apply(channel_);
-    if (rx2Opened_) apply(rx2Channel_);
+    api.SetRXAAGCMode(ch, mode);
+    if (api.SetRXAAGCFixed)
+        api.SetRXAAGCFixed(ch, kAgcFixedGainDb);
+    if (mode != kAgcModeOff) {
+        int decayMs = 250, hangMs = 0, hangThr = 100;
+        if (mode == kAgcModeFast)      { decayMs =  50; hangMs =    0; hangThr = 100; }
+        else if (mode == kAgcModeSlow) { decayMs = 500; hangMs = 1000; hangThr =   0; }
+        if (api.SetRXAAGCDecay)         api.SetRXAAGCDecay(ch, decayMs);
+        if (api.SetRXAAGCHang)          api.SetRXAAGCHang(ch, hangMs);
+        if (api.SetRXAAGCHangThreshold) api.SetRXAAGCHangThreshold(ch, hangThr);
+    }
 }
 
 void WdspEngine::setNrEnabled(bool on)
@@ -2864,16 +2885,18 @@ void WdspEngine::setNnrMaskFloorDb(double db)
 void WdspEngine::pushAgcThresh()
 {
     if (!opened_ || !wdsp_) return;
+    applyAgcThresh_(channel_);
+    if (rx2Opened_) applyAgcThresh_(rx2Channel_);
+}
+
+void WdspEngine::applyAgcThresh_(int ch)
+{
     const WdspApi &api = wdsp_->api();
-    auto apply = [&](int ch) {
-        if (api.SetRXAAGCSlope)
-            api.SetRXAAGCSlope(ch, kAgcSlope);
-        if (api.SetRXAAGCThresh)
-            api.SetRXAAGCThresh(ch, agcThreshDb_, kAgcThreshFftSize,
-                                static_cast<double>(cfg_.inRate));
-    };
-    apply(channel_);
-    if (rx2Opened_) apply(rx2Channel_);
+    if (api.SetRXAAGCSlope)
+        api.SetRXAAGCSlope(ch, kAgcSlope);
+    if (api.SetRXAAGCThresh)
+        api.SetRXAAGCThresh(ch, agcThreshDb_, kAgcThreshFftSize,
+                            static_cast<double>(cfg_.inRate));
 }
 
 // No-persist core: clamp/store/push + emit, no QSettings write.  The latch
@@ -4333,6 +4356,10 @@ void WdspEngine::dispatchAudioFrame(const double *audio, int nframes)
     const double *heard = replay_.process(audio, nframes,
                                           txMuted_.load(std::memory_order_relaxed) || oldBand);
 
+    // Hover to listen: while the pointer's signal plays, the receivers are low under it.
+    // Only the speakers hear it, and VOX, which must not open on it.
+    const bool hover = mixHover_(nframes);
+
     // #91 VOX anti-VOX — running RMS of the RX audio the operator HEARS
     // (post-EQ, mono-dup: audio[2*f] is the L==R sample).  A studio-
     // monitor setup can spill this into the mic; the VOX gate reads this
@@ -4344,7 +4371,8 @@ void WdspEngine::dispatchAudioFrame(const double *audio, int nframes)
     if (nframes > 0) {
         double sumsq = 0.0;
         for (int f = 0; f < nframes; ++f) {
-            const double s = heard[2 * f];
+            double s = heard[2 * f];
+            if (hover) s = s * hoverDuck_[static_cast<size_t>(f)] + hoverPcm_[static_cast<size_t>(f)];
             sumsq += s * s;
         }
         const double rms  = std::sqrt(sumsq / nframes);
@@ -4450,6 +4478,11 @@ void WdspEngine::dispatchAudioFrame(const double *audio, int nframes)
     // path uses.  BIN/balance are skipped below (mono self-monitor).
     const double monGain = posToGain(monVolume_.load(std::memory_order_relaxed))
                          * (hl2Out_ ? kHl2OutAtten : 1.0);
+    const bool hoverSub = hoverSub_.load(std::memory_order_relaxed);
+    const double hoverGain = !hover || (hoverSub ? mutedRx2_ : muted_).load(std::memory_order_relaxed)
+        ? 0.0
+        : posToGain((hoverSub ? volumeRx2_ : volume_).load(std::memory_order_relaxed))
+              * (hl2Out_ ? kHl2OutAtten : 1.0);
     for (int f = 0; f < nframes; ++f) {
         double l, r;
         if (monitorOn) {
@@ -4480,6 +4513,11 @@ void WdspEngine::dispatchAudioFrame(const double *audio, int nframes)
                 binauralStep(l, &l, &r);
             l *= lBal;
             r *= rBal;
+        }
+        if (hover && !monitorOn) {
+            const double p = hoverPcm_[static_cast<size_t>(f)] * hoverGain;
+            l = l * hoverDuck_[static_cast<size_t>(f)] + p * lBal;
+            r = r * hoverDuck_[static_cast<size_t>(f)] + p * rBal;
         }
         l = std::clamp(l, -1.0, 1.0);
         r = std::clamp(r, -1.0, 1.0);
@@ -4729,6 +4767,9 @@ void WdspEngine::feedIq(const double *iq, int nframes)
         // all monitor routes drain the one ring on one thread.  The
         // tciAudioBlock signal is QueuedConnection, so emitting from the mix
         // thread instead of here is behavior-identical for the client.
+
+        // Hover to listen, before this block's mix wants its sound.
+        feedHover_(blockPtr, false);
 
         // Step 3e/5 — Stage B.6.b-retry: push the WDSP RX channel's
         // output block into the ported AAMix's stream-0 ring via

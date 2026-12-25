@@ -928,8 +928,18 @@ public:
     // #199 Stage 4 — the editable OC table for the Settings "Filters / BCD"
     // tab.  The tab mutates it via OcControl's setters, then calls
     // applyOcEdit() to persist (oc/*) + re-emit the current-band pattern.
+    // While transmitting an edit that would move the pins is put back.
     lyra::oc::OcControl *ocControl() { return &oc_; }
     void applyOcEdit();
+    // The filter pins in use, and whether a change of them to `after` is refused because
+    // something transmits (logged, as `what`).  XvtrSlots asks too.
+    lyra::engine::txrules::FilterPins filterPins() const;
+    bool filterChangeRefused(const QString &what, lyra::engine::txrules::FilterPins now,
+                             lyra::engine::txrules::FilterPins after);
+    // The same for the transverters (engine/TxRules.h), and a refusal also stops what is
+    // on the air.
+    lyra::engine::txrules::XvtrTx xvtrTx() const;
+    bool xvtrChangeRefused(const QString &what, lyra::engine::txrules::XvtrTx after);
     // TX-0a telemetry getters — convert the raw 12-bit EP6 ADC slots
     // (written by the RX worker) on the main thread.  Sentinel raw < 0
     // → NaN ("no telemetry yet").  Formulas per the documented HL2
@@ -972,6 +982,14 @@ public:
         return keyIntent_.load(std::memory_order_acquire) ||
                mox_.load(std::memory_order_acquire);
     }
+    // On the air, or on the way there or back: by MOX, or by the radio itself (typed CW,
+    // the KEY jack).  sending() goes on through the gaps between CW letters and words.
+    bool    transmitting() const { return transmitting_(); }
+    bool    sending() const { return transmitting_() || cwWatch_ == CwWatch::Over; }
+    // The wire has MOX, or the radio keys itself: not the delays before and after.
+    bool    carrierPossible() const { return mox_.load(std::memory_order_relaxed) || radioKeys_(); }
+    // MOX is asked for and was allowed.  Only from the thread that owns this object.
+    bool    moxRequested() const { return requestedMox_; }
     // #105 — CW message-level keyed state for UI consumers (the meter
     // flip).  QSK CW keys the PA at the gateware and deliberately leaves
     // the wire MOX bit (moxActive_) low, so the UI needs a separate signal
@@ -987,6 +1005,11 @@ public:
     // truth: red-on-air + panadapter TX rescale follow this so they flip for
     // QSK CW; the wire MOX bit (moxActive) is unchanged.
     bool    txDisplayActive() const { return txDisplayActive_; }
+    // Something keys the radio at this moment, by MOX, CW text or the KEY jack, as far
+    // as this side can tell.  Lock-free, any thread.
+    bool    keyedNow() const noexcept;
+    // Likewise, or is about to, or is between two words of CW.  Main thread.
+    bool    keyedOrAbout() const;
     // One-click jumps (GEN/TIME/Mem/XVTR, band-plan markers) call this with
     // the target frequency.  True = ignore the jump: we are transmitting and
     // it would leave the current amateur band or Xvtr slot (a band change
@@ -1001,6 +1024,9 @@ public:
     // VFO B moves (CAT FB, TCI vfo:0,1): VFO B only matters while SPLIT makes
     // it the TX frequency; otherwise it is an idle register and always passes.
     bool txBlocksVfoBJump(quint32 targetHz);
+    // A memory sets several things one after the other.  Asked before the first: VFO A on
+    // `aHz`, and with `split` VFO B on `bHz` to transmit.
+    bool txBlocksMemory(quint32 aHz, bool split, quint32 bHz);
     // A band jump was refused while transmitting: un-key (MOX off through the
     // normal TR sequence, which also clears TUN), abort any CW being sent,
     // and emit txBandChangeBlocked() for the status-bar cue.
@@ -1024,10 +1050,13 @@ public:
     // wire value; UI converts to/from 0..100 %.  Reads the wire atomic.
     int     txDriveLevel() const { return txDriveLevel_.load(std::memory_order_relaxed); }
     // The drive in use, 0..255: the slider or, while TUNE is on with its own
-    // drive, that one; less the digital-mode cut and the watts-cap ceiling.
+    // drive, that one; less the digital-mode cut, the watts-cap ceiling and a
+    // fold by the SWR or watts protection.
     // Before PA gain, so 255 is full drive on every band.  A power reading is
     // a full-drive one by this, not by txDriveLevel().
     int     driveInUseRaw() const;
+    // txDriveLevel() is that of a fold, until the next key-down, not what was set.
+    bool    driveFolded() const { return swrFolded_; }
     // Drive byte actually emitted by applyTxPower_ after digital-mode cut,
     // watts-cap ceiling, family volume, and (HL2 P1 only) CW fold.  P2 HP
     // analog drive [345] must read this, not the operator slider.
@@ -1463,7 +1492,9 @@ public slots:
     // every moxActiveChanged(false) edge by the ctor's self-wired
     // safety so a stray MOX click after a tune session can't re-emit
     // the carrier.  Not persisted — operator must explicitly arm.
-    void setTuneEnabled(bool on);
+    // Returns whether Tune is on now.  It can be refused, and under MOX that also stops
+    // transmitting: who asked must not ask for MOX then, or the stop is undone.
+    bool setTuneEnabled(bool on);
     // Arm/disarm the continuous two-tone generator.
     // Mutually exclusive with Tune and the noise stimulus, and
     // auto-cleared when MOX drops.
@@ -1599,12 +1630,14 @@ public:
     // TUNE / 2-Tone or start the keyer, so a refused key-down leaves nothing
     // armed behind it.  Logs nothing; keyDownAllowed() logs the refusal and
     // tells the operator (keyRefusedText), as noteKeyRefused() does for a caller
-    // that asked keyDownRefusal().
-    // forTune: for Tune's carrier, which 0% drive in CW doesn't refuse.
+    // that asked keyDownRefusal().  `cw`: it keys CW that goes around MOX, whoever asks.
+    // `tune`: it is for Tune, which isn't on yet and sends from a little off the dial, and
+    // which 0% drive in CW doesn't refuse.
     lyra::engine::txrules::Refusal keyDownRefusal(lyra::engine::txrules::Source gate,
-                                                  bool forTune = false) const;
-    bool keyDownAllowed(lyra::engine::txrules::Source gate, bool forTune = false);
-    void noteKeyRefused(lyra::engine::txrules::Source gate, lyra::engine::txrules::Refusal why);
+                                                  bool cw = false, bool tune = false) const;
+    bool keyDownAllowed(lyra::engine::txrules::Source gate, bool cw = false, bool tune = false);
+    void noteKeyRefused(lyra::engine::txrules::Source gate, lyra::engine::txrules::Refusal why,
+                        bool tune = false);
     // The gate's inputs owned outside the stream.  The console's TX switch
     // (TxController::live) and MCP's Allow transmit with no Stop since
     // (the MCP transmit guard).  Turning the TX switch off also unkeys, stops the
@@ -1782,9 +1815,20 @@ public slots:
     // tx[0].cwx (per element) + tx[0].cwx_ptt (held per message); the
     // gateware keys the carrier + HW sidetone.  QSK (default break-in):
     // host stays RX, exactly like the paddle.  Thread-safe.
-    Q_INVOKABLE void sendCw(const QString& text);
+    // True: the text was taken, started or queued one word gap behind what
+    // is going out.  Not that it was sent in full: a stop or a trip can still
+    // end it.  False: transmit is refused, the mode isn't CW, or there is
+    // nothing in the text that can be keyed.
+    Q_INVOKABLE bool sendCw(const QString& text);
     // As above, gated as gate (an MCP client's send_cw: Mcp).
-    void sendCw(const QString& text, lyra::engine::txrules::Source gate);
+    bool sendCw(const QString& text, lyra::engine::txrules::Source gate);
+    // TCI's cw_macros.  Some programs send typed letters one at a time, so a
+    // single character follows with a letter gap; a space makes it a word gap,
+    // also one that comes by itself.
+    // `owner` is only a mark, for dropCwFrom(): the client the text comes from.
+    bool sendCwMacro(const QString& text, const void* owner = nullptr);
+    // Ends what that client has sent and not what anyone else has.
+    void dropCwFrom(const void* owner);
     Q_INVOKABLE void abortCw();
     // Terminal switch. Off (the default) leaves macros, the paddle, and
     // the on-screen window alone. On keeps cwx_ptt up after a message
@@ -1793,7 +1837,7 @@ public slots:
     Q_INVOKABLE void setCwTerminal(bool on);
     bool cwTerminal() const { return cwTerminal_.load(std::memory_order_relaxed); }
     Q_INVOKABLE void cwQueueMessage(const QString& prefix, const QString& call,
-                                    const QString& suffix);
+                                    const QString& suffix, const void* owner = nullptr);
     Q_INVOKABLE void cwCorrectCallsign(const QString& call);
 
     // #105 CW-3b — CWX "send as you type" (type-ahead).  cwTypeAhead
@@ -1842,7 +1886,10 @@ public slots:
     // TX NCO: not tuning → dial + keyed-CW marker offset.  SSB/DIG TUN
     // → dial ∓ kTuneCwPitchHz (USB-side −, LSB-side +) so postgen
     // ±kTuneCwPitchHz nets to the dial.  CW TUN → same NCO as keyed CW.
-    int txDdsHzForTune(quint32 dialHz) const;
+    int txDdsHzForTune(quint32 dialHz) const {
+        return txDdsHzFor_(dialHz, tuneEnabled_.load(std::memory_order_relaxed));
+    }
+    int txDdsHzFor_(quint32 dialHz, bool tune) const;
     // #105 CW-2 — VFO − DDS carrier offset for the current TX mode (CWU
     // +pitch / CWL −pitch / other 0), == WdspEngine::cwMarkerOffsetForMode,
     // using the live cwPitchHz_.  Added to the non-tuning TX NCO so the keyed
@@ -1952,6 +1999,9 @@ signals:
     // the keydown gets cancelled mid-mox_delay; the pulse decays via the
     // UI timer regardless.
     void moxIntentPulse();
+    // The MOX bit went off the wire.  When MOX is pressed again on the way down, this is
+    // all that comes in between, and the bit is back a few milliseconds later.
+    void carrierDown();
     // TX-0c-pa-debug — fires on operator-set changes to the safety
     // timeout + bypass.  Settings UI binds via Q_PROPERTY; persistence
     // lives in the setter.
@@ -1972,6 +2022,10 @@ signals:
     // TX-0c-pa-drive — operator-tunable drive DAC level changed (via
     // Settings SpinBox or persistence reload).  Raw 0..255 wire value.
     void txDriveLevelChanged(int level);
+    // Emitted ONLY by setTxDriveLevel() (slider, TCI, per-band restore), also
+    // for the value it has already — NOT by a fold or by its end.  Lets
+    // BandMemory save the operator's drive without the reduced one.
+    void txDriveSetByOperator(int level);
     // TX-0c-tune — tune-tone armed state changed (via TX panel button,
     // operator unarm, or the moxActiveChanged(false) safety auto-clear).
     void tuneEnabledChanged(bool on);
@@ -2187,7 +2241,9 @@ private:
     bool cwLineDown_() const;          // PTT line or key tip, once trusted
     void startCwWatch_();
     void watchCwKeying_();             // cwWatchTimer_ tick
-    bool cwSwrDue_() const;            // CW's SWR check has something to measure
+    bool cwSwrDue_() const;            // CW's SWR and watts checks have something to measure
+    double cwSwrLimitNow_() const;     // what they measure against; infinite when it is off
+    double cwWattsLimitNow_() const;   // in the raw watts of noteCwPair_
     void restartCwSwr_(bool blank = true);   // a new dwell, or off if not due
     void beginCwOver_();
     void endCwOver_();
@@ -2209,28 +2265,39 @@ private:
 
     // Reasons to keep the radio's PA off while it can still key itself: the
     // only thing that stops the KEY jack.  For this run only; the PA switch and
-    // its setting don't move.  Host MOX always gets the PA; what refuses it while a
-    // key is down is the key-down gate.
-    enum PaHold : unsigned { kPaHoldCwStopped = 1u, kPaHoldKeyBlocked = 2u };
+    // its setting don't move.  Host MOX always gets the PA, with its bit and not before:
+    // until then its filter is still moving.  What refuses it while a key is down is the
+    // key-down gate.
+    enum PaHold : unsigned { kPaHoldCwStopped = 1u, kPaHoldKeyBlocked = 2u, kPaHoldCwFilter = 4u,
+                           kPaHoldFilterMoves = 8u };
     void setPaHold_(PaHold why, bool on);
-    // But in CW at 0% drive MOX doesn't get it either: that is Tune, which makes no
-    // power in CW, or a MOX that is ending.
+    // But at 0% drive MOX doesn't get it either.  In CW that is Tune, which makes no
+    // power there, or a MOX that is ending; outside CW it is voice without power, and a
+    // key that closes under it would have some.  Tune there has a drive of its own.  The
+    // drive raised, that key has to be let go first.
     bool paHoldDue_() const {
         return paHolds_ != 0 && !onProtocol2_()
-            && ((!requestedMox_ && !mox_.load(std::memory_order_relaxed))
-                || cwDriveZero_());
+            && (!mox_.load(std::memory_order_relaxed) || keyUnderHold_
+                || (driveZero_() && (cwModeSet_() || !tuneEnabled_.load(std::memory_order_relaxed))));
+    }
+    bool cwModeSet_() const {
+        const int m = txMode_.load(std::memory_order_relaxed);
+        return m == 3 || m == 4;
     }
     // The HL2 keys CW itself, past the digital gain: only the power byte counts, and
-    // its lowest step is not off.  So 0% drive there means that nothing may key CW.
+    // its lowest step is not off.  So 0% drive means that nothing may key CW, and the
+    // KEY jack does that in every mode.
     // 0% as the operator sees it, and the operator's own setting, not a fold's.
     static bool showsAsZero_(int raw) { return std::lround(raw * 100.0 / 255.0) <= 0; }
-    bool cwDriveZero_() const {
-        const int m = txMode_.load(std::memory_order_relaxed);
-        return (m == 3 || m == 4) && !onProtocol2_()
+    bool driveZero_() const {
+        return !onProtocol2_()
             && showsAsZero_(swrFolded_ ? swrFoldPreDrive_
                                        : txDriveLevel_.load(std::memory_order_relaxed));
     }
+    bool cwDriveZero_() const { return cwModeSet_() && driveZero_(); }
     void syncCwDrive_();               // after anything cwDriveZero_() looks at changed
+    // After the wire's MOX came or went: with a watts cap the byte is another one.
+    void syncDriveByte_() { applyTxPower_(txDriveLevel_.load(std::memory_order_relaxed)); }
     void syncPaHold_();                // after host MOX came or went; cwStopText() too
 
     // While nothing may key (TX off, TX Inhibit or another lock of the key-down
@@ -2239,9 +2306,52 @@ private:
     enum class KeyBlock { None, Locked, Release };
     enum class KeyLine { Up, Down, Unknown };
     KeyLine keyLine_() const;
-    lyra::engine::txrules::GateInput locks_() const;   // the gate's inputs but a held key
+    // At 0% drive nothing has the PA outside CW, and a key is closed: Tune, with its own
+    // drive, would bring the PA to that key.
+    bool tuneMeetsKey_() const;
+    lyra::engine::txrules::GateInput locks_(bool tune = false) const;   // the gate's inputs but a held key
+    // The transverters' part in it, for what is really sent (engine/TxRules.h), with VFO A
+    // and the transmit dial there.
+    lyra::engine::txrules::XvtrTx xvtrTxAt_(quint32 aHz, quint32 txHz, bool shift, bool tune) const;
+    lyra::engine::txrules::XvtrTx xvtrTx_(bool tune) const;
+    void stopForXvtr_(lyra::engine::txrules::Refusal why);   // None: a change was refused
+    void endXvtrStopped_();            // that needs no telling any more: keyed again, or a while ago
+    bool rptShift_() const {
+        return splitEnabled_.load(std::memory_order_relaxed) && rptActive_.load(std::memory_order_relaxed);
+    }
+    void syncXvtrTx_();                // after VFO A or what is sent moved, before it is sent
     void syncKeyBlock_();              // after anything the gate looks at changed
+    void tellRefused_();               // keyRefusedText(), from what was refused
+    void disarmTestSignals_();         // Tune, 2-Tone and noise
     void stopForLock_();               // unkey now, and drop what waits to key
+    // CW, which leaves the filter pins on VFO A's receive row, would go out through the
+    // wrong low-pass filter.  MOX moves them itself, on Protocol 2 for CW as well.
+    bool cwFilterDiffers_() const;
+    bool cwXitDiffers_() const;        // and that only because of XIT
+    // New pins take their turn on the way to the radio, up to 25 ms, one can be lost, and
+    // then a relay moves.  Until then the PA is held: nothing at the radio keys, and text
+    // waits.  MOX doesn't, since it waits for its filter itself.
+    static constexpr int kFilterMoveMs = 70;
+    void filterMoves_();
+    void pollFilterMove_();
+    bool keyClosedInMove_() const;
+    // The line is taken for a foot switch and keys MOX.
+    bool lineKeysMox_() const {
+        const int tm = txMode_.load(std::memory_order_relaxed);
+        return hwPttEnabled_.load(std::memory_order_acquire) && !(cwFwKeyer_ && (tm == 3 || tm == 4));
+    }
+    // On the air, or on the way there or back: by MOX, or by the radio itself.
+    bool transmitting_() const { return hostKeyed_() || fsmRunning_ || radioKeys_(); }
+    bool radioKeys_() const;
+    quint32 withXit_(quint32 hz) const;
+    // The pins with VFO A and the transmit frequency there, and the outputs on or off.
+    lyra::engine::txrules::FilterPins filterPinsAt_(quint32 rxHz, quint32 txHz, bool board) const;
+    bool moveRefused_(const QString &what, quint32 rxHz, quint32 txHz, bool shift);
+    bool vfoAMoveRefused_(quint32 hz);
+    bool vfoBMoveRefused_(const QString &what, quint32 hz);   // while it is what transmits
+    bool jumpBlocked_(quint32 fromHz, quint32 targetHz);
+    bool xitRefused_(int offsetHz);
+    bool ocChangeRefused_(const QString &what, bool board);   // true: the table is put back
     // open()'s first words to the radio, around `sendStart` (false: it failed).
     bool startRadio_(const std::function<bool()>& sendStart);
     void foldWattsProtect(double fwdW, double capW);  // Stage 3b-2 reactive cap
@@ -2318,9 +2428,10 @@ private:
     // Every drive-byte write + every TX band change funnels here.  No-op
     // until create_xmtr (set_drive_level/SetTXFixedGain are guarded).
     void   applyTxPower_(int requestedRaw);
-    // requestedRaw, or TUNE's own drive (held to the max drive limit and an
-    // SWR fold) while it is on, less the digital-mode cut.  Shared by applyTxPower_ and driveInUseRaw().
+    // requestedRaw, or TUNE's own drive (held to the max drive limit) while it
+    // is on, less the digital-mode cut.  Shared by applyTxPower_ and driveInUseRaw().
     int    reducedDriveRaw_(int requestedRaw) const;
+    bool   digitalCutOn_() const;            // on, and in a digital mode
     QString txCalKey_(const QString &logical) const;
     void    loadTxPowerCal_();
     // Thetis HL2: RadioVolume = min(drive% · gbb[band]/100 / 93.75, 1).
@@ -2340,23 +2451,27 @@ private:
     // un-tuned band, + the TUN auto-learn servo.
     int    wattsFallbackCeilingRaw_(int band, double capW) const;
     void   tickCapServo_(double fwdW);
-    // Clear a watts/SWR fold and restore Drive from the persisted slider,
-    // clamped to the locked watts ceiling — never the pre-fold peak if the
-    // operator has since turned Drive down.
+    // Clear a watts/SWR fold and restore Drive from the persisted slider as it
+    // is — never the pre-fold peak if the operator has since turned Drive
+    // down.  The watts ceiling is applied where the drive is sent.
     void   restoreFoldedDriveSafely_();
-    // Holds Tune's own drive at or under raw (255 = not folded) and re-applies.
-    void   setTuneFold_(int raw);
+    // Holds the drive in use at or under raw (255 = not folded) and re-applies.
+    void   setDriveFold_(int raw);
+    // One fold step: that, and the TX Drive readout with it.
+    void   foldDriveTo_(int raw);
     bool   capTunedFor_(int band, double capW) const;
     // Recompute the OC pattern (frame-0 C2) from the current band +
     // filter-board-enabled state.  Main thread only.  `transmitting`
     // picks the TX-side or RX-side per-band OC table (n2adrOcPattern
     // in bands.cpp): on N2ADR boards the LPF bits are identical and
     // only the 3 MHz HPF differs (RX-only), but the call still wires
-    // correctly for other filter boards.  Defaults to false so non-FSM
-    // callers (ctor, freq change, board enable) emit the RX pattern;
-    // the FSM keydown/keyup hooks pass true/false to switch at the
-    // right TR-sequenced moments.
-    void updateOcPattern(bool transmitting = false);
+    // correctly for other filter boards.  The FSM keydown/keyup hooks
+    // pass true/false to switch at the right TR-sequenced moments;
+    // everyone else (ctor, freq change, board enable) uses the one below.
+    void updateOcPattern(bool transmitting);
+    // The RX pattern, now or, while anything transmits, once it is over.
+    void updateOcPattern();
+    quint8 ocBitsFor_(quint32 rf, bool transmitting, bool board) const;
     void applyRx2GroundBit(bool transmitting);
     // #199 Stage 2 — OC wire sink (the write-tail of the old updateOcPattern)
     // + the N2ADR preset seeder for the editable OcControl table.
@@ -2833,6 +2948,10 @@ private:
     // routes updateOcPattern() through it; seeded with the N2ADR preset so
     // an enabled board reproduces today's per-band pattern byte-for-byte.
     lyra::oc::OcControl  oc_;
+    lyra::oc::OcControl::Table ocKept_;    // as last let in: what a refused edit goes back to
+    bool                 ocPinsDue_ = false;   // updateOcPattern() waits for receive
+    QString              filterRefused_;       // the last one logged, and when
+    qint64               filterRefusedMs_ = 0;
     // Step 3d: DDC0 IQ sink (DSP engine).  Set once before open();
     // read on the RX worker thread.  Default-empty = no DSP wired.
     // Stage 2b2: iqSink_ retired — setIqSink() now registers on
@@ -3094,6 +3213,7 @@ private:
     int     swrOverTicks_ = 0;         // consecutive over-limit ticks (dwell)
     int     wattsOverTicks_ = 0;       // Stage 3b-2 — over-watts-cap dwell
     // The CW watch (watchCwKeying_).
+    static constexpr double kWattsCapMargin = 1.30;  // over the cap by this: too much
     static constexpr double kCwKeyDetectW   = 0.5;   // W — clearly keyed RF
     static constexpr int    kCwWatchMs      = 5;     // acts this soon; misses nothing if late
     static constexpr int    kCwQuietMs      = 2000;  // over a word gap at 5 wpm
@@ -3129,15 +3249,26 @@ private:
     // new order drops what was counted, and an answer to an old one is no answer.
     std::atomic<quint32> cwSwrOrder_{0};
     std::atomic<quint32> cwSwrBlanks_{0};   // moved on: blank first
+    // The watts cap goes the same way, with an answer of its own.
     std::atomic<double>  cwSwrLimit_{kSwrProtectDefaultLimit};
+    std::atomic<double>  cwWattsLimit_{0.0};
     std::atomic<double>  cwSwrHitSwr_{0.0};   // EP6 thread writes, before the next
     std::atomic<quint32> cwSwrHit_{0};        // EP6 thread writes
+    std::atomic<double>  cwWattsHitW_{0.0};   // and these two
+    std::atomic<quint32> cwWattsHit_{0};
     // The PTT line reads high at rest on some units: it counts only once it has
     // been low for a while since connecting.  The EP6 thread says so.
     std::atomic<bool>    cwLineTrusted_{false};
     std::atomic<bool>    ep6KeyUp_{false};    // line and tip low for kCwKeyUpMs
     std::atomic<bool>    ep6LineKnown_{false};   // long enough to know what it does
     std::atomic<bool>    ep6JackKeys_{false};    // the key tip is keying, any line
+    struct CwDwell {
+        int     verdict  = 0;          // 1 bad, -1 good, 0 in a gap
+        qint64  verdictNs = 0;         // how long it has held in this element
+        qint64  badNs    = 0;          // key-down time that was bad (dwell)
+        qint64  goodNs   = 0;          // and good since then; `clearNs` of it clears that
+        bool    over(int now, qint64 ns, qint64 dwellNs, qint64 clearNs);   // true: a full dwell
+    };
     struct {                           // EP6 thread only, but for resetEp6Cw_
         qint64  heardNs  = 0;          // since connecting, up to kKeyLineKnownNs
         qint64  lowNs    = 0;          // line and key tip both low, unbroken
@@ -3148,9 +3279,7 @@ private:
         quint32 order    = 0;          // the order these are for
         quint32 blanks   = 0;
         qint64  blankNs  = 0;          // still to go
-        int     verdict  = 0;          // 1 bad, -1 good, 0 in a gap
-        qint64  verdictNs = 0;         // how long it has held in this element
-        qint64  badNs    = 0;          // key-down time with bad SWR (dwell)
+        CwDwell swr, watts;
     } ep6Cw_;
     bool    cwTrustSeen_    = false;   // the watch knows about the trust
     bool    cwTypingTold_   = false;   // refused typing is logged once a stop
@@ -3160,22 +3289,37 @@ private:
     QString cwStopWhy_;                // for as long as the stop lasts
     QString cwStopText_;               // that, but empty while MOX is on
     qint64  cwLineMs_       = -kCwQuietMs;   // when the watch last saw it down
+    qint64  keyUnderMoxMs_  = -1;      // the same for a key under this MOX; -1 none yet
     KeyBlock keyBlock_      = KeyBlock::None;
+    bool    keyUnderHold_   = false;   // Release: it closed under MOX without the PA
+    bool    cwFilterHeld_   = false;   // cwFilterDiffers_(), as syncKeyBlock_ last saw it
+    bool    filterMoving_   = false;   // filterMoves_(), until it is over
+    bool    moveLineLow_    = false;   // the line was low since then: high is a key that closed
+    qint64  filterMovedMs_  = 0;
+    bool    lastJackKeys_   = false;   // ep6JackKeys_ at the last poll
     bool    keyWasHeld_     = false;   // down as the last session ended, blocked
     lyra::engine::txrules::Refusal keyRefused_ = lyra::engine::txrules::Refusal::None;
     bool    keyRefusedItself_ = false; // KeyHeld: the key's own press, not the host's
-    QString keyRefusedText_;           // for that
+    bool    keyRefusedTune_ = false;   // it was Tune, and voice may be fine: a transverter's, or a closed key
+    lyra::engine::txrules::XvtrTx xvtrSeen_;   // xvtrTx(), as syncXvtrTx_ last saw it: for its stop only
+    bool    paOverlay_      = false;   // a transverter keeps the PA off, as last sent
+    bool    paOverlayDue_   = false;   // that has to change, on receive
+    bool    xvtrStopped_    = false;   // stopForXvtr_(), until the next press or for a while
+    QTimer  xvtrStoppedTimer_;
+    bool    changeRefused_  = false;   // filterChangeRefused(), until receive again
+    QTimer  changeRefusedTimer_;       // looks for that, on Protocol 2 as well
+    QString keyRefusedText_;           // for those
     bool    keyUpAtPoll_    = false;   // keyLine_() at the last poll
     unsigned paHolds_       = 0;       // PaHold bits
     bool    paHeld_         = false;   // as last sent
     // #169 Phase 1b — Fold action state.  swrProtectAction_ 0=Cut/1=Fold.
-    // While folded, swrFoldPreDrive_ holds the operator's drive at the
-    // first fold step so the next key-down (armSwrProtect) restores it.
+    // While folded, driveFoldRaw_ limits what is sent, whatever the TX Drive
+    // or Tune slider says, until the next key-down (armSwrProtect).
     int     swrProtectAction_ = 0;          // 0 = Cut (default), 1 = Fold
     int     foldMinDrivePct_  = kFoldMinDrivePctDefault;
     bool    swrFolded_        = false;      // a fold step has been applied
     int     swrFoldPreDrive_  = 0;          // operator drive at fold start, or as set since
-    int     tuneFoldRaw_      = 255;        // Tune's own drive while folded; 255 = as set
+    int     driveFoldRaw_     = 255;        // the most drive in use while folded; 255 = no limit
     // #170a — Max TX drive cap (1..100 %; 100 = no cap).  Enforced in
     // setTxDriveLevel (every drive write funnels there) + the open
     // re-push + applyDriveLevelNoPersist via maxDriveRaw().
@@ -3242,6 +3386,7 @@ private:
     std::mutex cwEdgeMtx_;
     std::atomic<bool> cwxKeyDown_{false};
     std::atomic<bool> cwxPttDown_{false};
+    std::atomic<bool> p2CwBegan_{false};    // cwx_ptt rose since applyP2CwCarrier looked
     std::atomic<bool> p2CwHost_{false};
     int               p2CwTone_ = -1;       // stream thread: -1 off, 0 hold, 1 element
     bool              p2CwRaisedMox_ = false;
@@ -3256,6 +3401,8 @@ private:
     // moxActiveChanged and cwKeyingActiveChanged in the ctor.
     void   updateTxDisplayActive();
     void   ensureCwKeyer();
+    bool   sendCw_(const QString& text, lyra::engine::txrules::Source gate, bool letterGap,
+                   const void* owner = nullptr);
     std::unique_ptr<lyra::tx::CwKeyer> cwKeyer_;
     std::atomic<bool> cwTerminal_{false};
     // Stops the CW keyer and drops a held CW key at once (a lock or

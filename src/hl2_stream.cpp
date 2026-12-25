@@ -292,6 +292,15 @@ HL2Stream::HL2Stream(QObject *parent) : QObject(parent) {
     autoLnaTimer_.setInterval(kAutoLnaPeriodMs);
     connect(&autoLnaTimer_, &QTimer::timeout,
             this, &HL2Stream::onAutoLnaTick);
+    changeRefusedTimer_.setInterval(50);
+    connect(&changeRefusedTimer_, &QTimer::timeout, this, [this] {
+        if (transmitting_()) return;
+        changeRefusedTimer_.stop();
+        tellRefused_();
+    });
+    xvtrStoppedTimer_.setInterval(10000);
+    xvtrStoppedTimer_.setSingleShot(true);
+    connect(&xvtrStoppedTimer_, &QTimer::timeout, this, &HL2Stream::endXvtrStopped_);
     // Stage 2b2-fix-v2 — HW-PTT-in poll timer (Qt main thread).
     // 50 ms cadence (20 Hz) — fast enough that foot-switch
     // press-to-key feels instantaneous, slow enough that the
@@ -851,9 +860,9 @@ HL2Stream::HL2Stream(QObject *parent) : QObject(parent) {
         // The gate let it by, so no key is down but the foot switch that asks.
         cwQuietMs_ = std::max(cwQuietMs_, kCwKeyUpMs);
         liftCwStop_();
-        syncPaHold_();
     });
     connect(this, &HL2Stream::moxActiveChanged, this, [this](bool on) {
+        keyUnderMoxMs_ = -1;
         if (on) restartCwSwr_();                 // a key can also go under MOX
         else    cwHostOffMs_ = cwClock_.elapsed();
         syncPaHold_();
@@ -1615,6 +1624,7 @@ void HL2Stream::open(const QString &ip) {
     lyra::wire::ep6_reset_status_key_bits();
     lastKeyBitsLogged_ = 0xFF;
     hwPttTimer_.start();
+    filterMovedMs_ = cwClock_.elapsed();     // the pins go out from here on, not at startRadio_
 }
 
 // The radio keeps its PA bit from the last program, and a key in its KEY jack needs
@@ -1651,6 +1661,7 @@ bool HL2Stream::startRadio_(const std::function<bool()>& sendStart) {
                    kLnaMinDb, kLnaMaxDb) + 12, 0);   // HPSDR P1 +12 bias
     lyra::wire::SampleRateIn2Bits =     // sample-rate code (case 0 C1)
         sampleRateBits_.load(std::memory_order_relaxed);
+    if (ocPinsDue_) updateOcPattern();        // the link went before they could move
     lyra::wire::prn->oc_output = ocPattern_;  // OC pins (case 0 C2)
     // IO-board J3 = GPIO04_Fan.  DeskHPSDR "HL2 Band Volts / Dither
     // Bit" and MI0BOT Thetis chkHL2BandVolts both write this same
@@ -1672,6 +1683,7 @@ bool HL2Stream::startRadio_(const std::function<bool()>& sendStart) {
             static_cast<int>(txDriveLevel_.load(std::memory_order_relaxed)));
         applyTxPower_(seedDrive);   // Stage 3 — seed byte (case 10 C1) + txgain at TX-up
     }
+    if (ocPattern_ != 0) filterMoves_();      // the radio can have other ones
     syncKeyBlock_();                     // the PA hold for the KEY jack
     applyPaWire();                       // PA enable (case 10 C2/C3)
     lyra::wire::set_tx_step_attn_db(         // TX step-att (case 4/11)
@@ -1736,6 +1748,7 @@ void HL2Stream::close() {
     // here (bypassing the FSM's TR-delay chain) because the workers
     // are about to die — there's no time for a graceful keyup.
     mox_.store(false, std::memory_order_release);
+    syncDriveByte_();
     // The wire gate with it, before moxActiveChanged(false) below gives TX
     // audio back to the mic: the EP2 writer runs on until io_keep_running = 0.
     lyra::wire::XmitBit = 0;
@@ -1765,11 +1778,13 @@ void HL2Stream::close() {
         // fsmKeyupSettled.
         updateOcPattern(/*transmitting=*/false);
     }
+    filterMoving_  = false;                  // no poll comes to end it
+    if (cwKeyer_) cwKeyer_->setHeld(false);
     // A stop by the protection stays on (Stopped), since the link can also come
     // back by itself.
     cwWatchTimer_.stop();
     endCwOver_();
-    syncPaHold_();                           // MOX is off, also one that was only asked for
+    syncPaHold_();                           // MOX is off
     restartCwSwr_();                         // off: no answer from here on counts
     if (txSafetyTimer_ && txSafetyTimer_->isActive()) txSafetyTimer_->stop();
     emit tuneEnabledChanged(false);// TX panel UI follows
@@ -1854,7 +1869,7 @@ void HL2Stream::close() {
     // nothing may key is remembered: it would never be seen low, and pass for
     // such a line.  TX off and on forgets it.  A tip shows itself again, and only
     // that: on a line that can't show its release it must not be remembered.
-    keyWasHeld_ = keyBlock_ != KeyBlock::None
+    keyWasHeld_ = (keyBlock_ != KeyBlock::None || cwFilterHeld_)
         && (cwLineTrusted_.load(std::memory_order_relaxed) || keyWasHeld_)
         && keyLine_() == KeyLine::Down;
     resetEp6Cw_();
@@ -2274,6 +2289,9 @@ bool HL2Stream::refuseTxBandJump(quint32 fromHz, quint32 toHz) {
 void HL2Stream::setRx1FreqHz(quint32 hz) {
     if (bandReplayRefuses()) return;
     const quint32 prev = rx1FreqHz_.load(std::memory_order_relaxed);
+    // In split too: VFO A has the receive row of the filters.  Asked first, as a refused
+    // band jump stops MOX.
+    const bool filters = vfoAMoveRefused_(hz);
     // Simplex: VFO A is TX.  SPLIT: A is RX-only; B carries TX.  RPT
     // split counts as simplex here: a band jump would drop RPT (below)
     // and move TX with it, so refuse it while keyed like simplex does.
@@ -2281,7 +2299,7 @@ void HL2Stream::setRx1FreqHz(quint32 hz) {
          || rptActive_.load(std::memory_order_relaxed))
         && refuseTxBandJump(prev, hz))
         return;
-    if (prev == hz)
+    if (prev == hz || filters)
         return;
     rx1FreqHz_.store(hz, std::memory_order_relaxed);
     QSettings().setValue(QStringLiteral("rx/freqHz"), hz);
@@ -2322,8 +2340,10 @@ void HL2Stream::setRx1FreqHz(quint32 hz) {
     pushEffectiveRxFreq();
     if (!splitEnabled_.load(std::memory_order_relaxed))
         pushEffectiveTxFreq();
-    else
+    else {
+        syncXvtrTx_();
         emit txAnalyzerOffsetChanged(txAnalyzerOffsetHz());
+    }
     publishIoboardState();   // after the TX recompute: one word per tune
     emit rx1FreqChanged();
     emit logLine(QStringLiteral("RX1 -> %1 Hz (%2 MHz)")
@@ -2360,6 +2380,12 @@ void HL2Stream::setFreqCorrection(double factor) {
     emit freqCorrectionChanged(factor);
 }
 
+quint32 HL2Stream::withXit_(quint32 hz) const {
+    return static_cast<quint32>(qint64(hz)
+        + (xitEnabled_.load(std::memory_order_relaxed)
+               ? xitOffsetHz_.load(std::memory_order_relaxed) : 0));
+}
+
 void HL2Stream::pushEffectiveTxFreq() {
     if (bandReplayOn()) {
         txPushDue_ = true;
@@ -2374,23 +2400,21 @@ void HL2Stream::pushEffectiveTxFreq() {
     // XIT folds in here: TX = (split ? VFO B : VFO A) + xit offset.  Because
     // this is the ONE writer of the TX NCO + the DDC2/3 PS-feedback regs,
     // PureSignal samples the XIT-shifted TX automatically (no extra work).
-    const qint64 base = splitEnabled_.load(std::memory_order_relaxed)
-                            ? vfoBHz_.load(std::memory_order_relaxed)
-                            : rx1FreqHz_.load(std::memory_order_relaxed);
-    const quint32 eff = static_cast<quint32>(base
-        + (xitEnabled_.load(std::memory_order_relaxed)
-               ? xitOffsetHz_.load(std::memory_order_relaxed) : 0));
+    const quint32 eff = withXit_(splitEnabled_.load(std::memory_order_relaxed)
+                                     ? vfoBHz_.load(std::memory_order_relaxed)
+                                     : rx1FreqHz_.load(std::memory_order_relaxed));
     txFreqHz_.store(eff, std::memory_order_relaxed);
     if (elevenRxOnly_) {
         if (txBlockedOnEleven() && (requestedMox_ || cwKeyingActive_)) stopTxForBlockedJump();
         applyCwKeyerEnable();
     }
+    syncXvtrTx_();
     if (lyra::wire::prn != nullptr)
         // txDdsHzForTune applies the CW ∓pitch carrier offset (zero-beat).
         lyra::wire::set_tx_freq(ddsHzForRf(static_cast<quint32>(
             std::max(0, txDdsHzForTune(eff)))));
     applyPaWire();
-    syncKeyBlock_();                         // on or off a receive-only frequency
+    syncKeyBlock_();                         // on or off a receive-only frequency, or CW's filter
     // TX power model Stage 3 — the per-band PA Gain (gbb) changes when the
     // TX band changes, so re-apply the power with the new band's gbb.  Only
     // on an actual band change, so a freq dial tick within a band is free.
@@ -2583,8 +2607,19 @@ void HL2Stream::setRitOffsetHz(int hz) {
         pushEffectiveRxFreq();
 }
 
+// XIT can carry TX off the end of a band, and there off its filter.
+bool HL2Stream::xitRefused_(int offsetHz) {
+    const quint32 a = rx1FreqHz_.load(std::memory_order_relaxed);
+    const qint64 base = splitEnabled_.load(std::memory_order_relaxed)
+        ? vfoBHz_.load(std::memory_order_relaxed) : a;
+    return moveRefused_(QStringLiteral("XIT"), a, static_cast<quint32>(base + offsetHz), rptShift_());
+}
+
 void HL2Stream::setXitEnabled(bool on) {
     if (xitEnabled_.load(std::memory_order_relaxed) != on && bandReplayRefuses()) return;
+    if (xitEnabled_.load(std::memory_order_relaxed) != on
+        && xitRefused_(on ? xitOffsetHz_.load(std::memory_order_relaxed) : 0))
+        return;
     if (xitEnabled_.exchange(on, std::memory_order_relaxed) == on)
         return;
     QSettings().setValue(QStringLiteral("tx/xitEnabled"), on);
@@ -2595,6 +2630,7 @@ void HL2Stream::setXitEnabled(bool on) {
 void HL2Stream::setXitOffsetHz(int hz) {
     if (bandReplayRefuses()) return;
     hz = std::clamp(hz, -9999, 9999);
+    if (xitEnabled_.load(std::memory_order_relaxed) && xitRefused_(hz)) return;
     if (xitOffsetHz_.exchange(hz, std::memory_order_relaxed) == hz)
         return;
     QSettings().setValue(QStringLiteral("tx/xitOffsetHz"), hz);
@@ -2614,9 +2650,18 @@ void HL2Stream::writeDdc1Hz(int ddc0Hz) {
 
 void HL2Stream::setSplitEnabled(bool on) {
     if (splitEnabled_.load(std::memory_order_relaxed) != on && bandReplayRefuses()) return;
+    if (splitEnabled_.load(std::memory_order_relaxed) != on) {
+        const quint32 a = rx1FreqHz_.load(std::memory_order_relaxed);
+        if (moveRefused_(on ? QStringLiteral("split on") : QStringLiteral("split off"), a,
+                         withXit_(on ? vfoBHz_.load(std::memory_order_relaxed) : a),
+                         on && rptActive_.load(std::memory_order_relaxed)))
+            return;
+    }
     const bool prev = splitEnabled_.exchange(on, std::memory_order_relaxed);
-    if (prev == on)
+    if (prev == on) {
+        if (!on) setRptActive(false);
         return;
+    }
     QSettings().setValue(QStringLiteral("tx/splitEnabled"), on);
     // Split off (SPLIT button, RPT button, A/B pip, memory, CAT/TCI, desk,
     // band-change drop) always ends the RPT reason — the next split-on is
@@ -2649,10 +2694,16 @@ void HL2Stream::setSplitEnabled(bool on) {
 }
 
 void HL2Stream::setRptActive(bool on) {
+    // Only while split is on, which can have been refused.
+    if (on && !splitEnabled_.load(std::memory_order_relaxed)) return;
     if (rptActive_.load(std::memory_order_relaxed) != on && bandReplayRefuses()) return;
+    // Not refused while transmitting: split is on already, and without this it would pass
+    // for the operator's own, which may use two transverters.  A shift that may not is
+    // stopped by syncXvtrTx_, and its lock holds until it is changed.
     if (rptActive_.exchange(on, std::memory_order_relaxed) == on)
         return;
     QSettings().setValue(QStringLiteral("tx/rptActive"), on);
+    if (splitEnabled_.load(std::memory_order_relaxed)) syncXvtrTx_();   // or else split's end does it
     emit rptActiveChanged();
 }
 
@@ -2668,9 +2719,10 @@ void HL2Stream::setVfoBHz(quint32 hz) {
     const quint32 prev = vfoBHz_.load(std::memory_order_relaxed);
     if (prev == hz)
         return;
-    if (splitEnabled_.load(std::memory_order_relaxed)
-        && refuseTxBandJump(prev, hz))
-        return;
+    if (splitEnabled_.load(std::memory_order_relaxed)) {
+        const bool filters = vfoBMoveRefused_(QStringLiteral("VFO B move"), hz);
+        if (refuseTxBandJump(prev, hz) || filters) return;
+    }
     vfoBHz_.store(hz, std::memory_order_relaxed);
     QSettings().setValue(QStringLiteral("tx/vfoBHz"), hz);
     if (splitEnabled_.load(std::memory_order_relaxed))
@@ -2691,15 +2743,32 @@ void HL2Stream::setVfoBHz(quint32 hz) {
 
 bool HL2Stream::txBlocksBandJump(quint32 targetHz, bool sub) {
     if (bandReplayRefuses()) return true;
-    return txBlocksJumpFrom(sub ? rx2FreqHz() : rx1FreqHz(), targetHz);
+    // Also for a move that would be refused: the caller stops before it changes anything.
+    const bool filters = !sub ? vfoAMoveRefused_(targetHz)
+        : subEnabled() && vfoBMoveRefused_(QStringLiteral("RX2 move"), targetHz);
+    return jumpBlocked_(sub ? rx2FreqHz() : rx1FreqHz(), targetHz) || filters;
 }
 
 bool HL2Stream::txBlocksVfoBJump(quint32 targetHz) {
     if (bandReplayRefuses()) return true;
-    return splitEnabled() && txBlocksJumpFrom(vfoBHz(), targetHz);
+    if (!splitEnabled()) return false;
+    const bool filters = vfoBMoveRefused_(QStringLiteral("VFO B move"), targetHz);
+    return jumpBlocked_(vfoBHz(), targetHz) || filters;
 }
 
 bool HL2Stream::txBlocksJumpFrom(quint32 fromHz, quint32 targetHz) {
+    // It isn't said which VFO moves: the one that is there.
+    const bool filters = fromHz == rx1FreqHz() ? vfoAMoveRefused_(targetHz)
+        : fromHz == vfoBHz() && vfoBMoveRefused_(QStringLiteral("VFO B move"), targetHz);
+    return jumpBlocked_(fromHz, targetHz) || filters;
+}
+
+bool HL2Stream::txBlocksMemory(quint32 aHz, bool split, quint32 bHz) {
+    return txBlocksBandJump(aHz) || (split && txBlocksVfoBJump(bHz))
+        || moveRefused_(QStringLiteral("memory recall"), aHz, withXit_(split ? bHz : aHz), /*shift=*/split);
+}
+
+bool HL2Stream::jumpBlocked_(quint32 fromHz, quint32 targetHz) {
     if (!txDisplayActive_) return false;
     if (!txJumpCrosses(fromHz, targetHz)) return false;
     stopTxForBlockedJump();
@@ -2863,9 +2932,10 @@ void HL2Stream::setRx2FreqHz(quint32 hz) {
         return;
     // SUB+SPLIT: RX2 writes VFO B, which is TX.
     if (subEnabled_.load(std::memory_order_relaxed)
-        && splitEnabled_.load(std::memory_order_relaxed)
-        && refuseTxBandJump(prev, hz))
-        return;
+        && splitEnabled_.load(std::memory_order_relaxed)) {
+        const bool filters = vfoBMoveRefused_(QStringLiteral("RX2 move"), hz);
+        if (refuseTxBandJump(prev, hz) || filters) return;
+    }
     rx2FreqHz_.store(hz, std::memory_order_relaxed);
     QSettings().setValue(QStringLiteral("rx/rx2FreqHz"), hz);
     emit rx2FreqChanged();
@@ -2919,6 +2989,7 @@ void HL2Stream::setMox(bool on) {
         // raw MOX bit so diag/test tools that bypass the FSM still gate
         // the writer correctly.
         lyra::wire::XmitBit = on ? 1 : 0;
+        syncDriveByte_();
         // Raw setter bypasses the FSM's TR-delay chain — if anything
         // ever calls this in production, the operator needs to know.
         // Diag/test tools use it deliberately; nothing else should.
@@ -2931,6 +3002,7 @@ void HL2Stream::setTxFreqHz(quint32 hz) {
     if (bandReplayRefuses()) return;
     const quint32 prev = txFreqHz_.exchange(hz, std::memory_order_relaxed);
     if (prev != hz) {
+        syncXvtrTx_();
         // §5 (TX): prn->tx[0].frequency (case 1/5/6).  In simplex,
         // setRx1FreqHz mirrors this; the standalone setter covers
         // split-mode / direct TX-freq paths.
@@ -3102,9 +3174,8 @@ void HL2Stream::tickCapServo_(double fwdW) {
         persist();
         applyTxPower_(txDriveLevel_.load(std::memory_order_relaxed));
     }
-    // A fold from before Tune was given back when Tune came on, so one here
-    // is the SWR protection acting on this carrier.  It stays until the next
-    // key-down, and the ceiling doesn't climb meanwhile (below).
+    // A fold, of this carrier or of MOX before Tune came on, stays until the
+    // next key-down, and nothing is learned meanwhile (below).
     // SWR's 1 W floor is for ratio noise, not "is RF present enough to
     // learn." 20 m / 40 m parked at ~0.3 W never climbed while that
     // return gated the walk. NaN (no meter yet) still waits.
@@ -3115,8 +3186,8 @@ void HL2Stream::tickCapServo_(double fwdW) {
     // Pressing = Drive/Tune is at or above the locked ceiling. Low Drive
     // under a lock is operator intent (dim chip, less RF) — do NOT unlatch
     // or climb the ceiling, or the next Drive slam emits full RF before
-    // the meter can pull it back.
-    const bool pressing = requestedRaw >= ceil;
+    // the meter can pull it back.  Folded, the watts aren't the ceiling's.
+    const bool pressing = !swrFolded_ && requestedRaw >= ceil;
     // Throttle so the PWR meter settles between steps.
     if (++capServoTicks_ < kCapServoStepTicks) return;
     capServoTicks_ = 0;
@@ -3138,7 +3209,7 @@ void HL2Stream::tickCapServo_(double fwdW) {
             persist();
             applyTxPower_(requestedRaw);
         }
-    } else if (!swrFolded_ && !settled && pressing && requestedRaw > ceil && ceil < hardMax) {
+    } else if (!settled && pressing && requestedRaw > ceil && ceil < hardMax) {
         capCeilRaw_[band].store(std::min({hardMax, requestedRaw, ceil + climbStep}),
                                 std::memory_order_relaxed);
         persist();
@@ -3153,13 +3224,27 @@ void HL2Stream::restoreFoldedDriveSafely_() {
         QSettings().value(lyra::rig::scope::rigKey(QStringLiteral("tx/driveLevel")),
                           0).toInt(),
         0, 255);
-    applyDriveLevelNoPersist(std::min(stored, wattsDriveCeilingRaw_()));
-    setTuneFold_(255);
+    setDriveFold_(255);
+    applyDriveLevelNoPersist(stored);
 }
 
-void HL2Stream::setTuneFold_(int raw) {
-    if (tuneFoldRaw_ == raw) return;
-    tuneFoldRaw_ = raw;
+void HL2Stream::foldDriveTo_(int raw) {
+    if (!swrFolded_) swrFoldPreDrive_ = txDriveLevel_.load(std::memory_order_relaxed);
+    swrFolded_ = true;
+    setDriveFold_(raw);
+    // TX Drive shows the fold: down to where, with the digital-mode cut, it asks
+    // for no more than this.
+    int shown = raw;
+    if (digitalCutOn_()) {
+        const int pct = digitalDrivePct_.load(std::memory_order_relaxed);
+        shown = (raw * 100 + pct - 1) / pct;
+    }
+    applyDriveLevelNoPersist(std::min(shown, txDriveLevel_.load(std::memory_order_relaxed)));
+}
+
+void HL2Stream::setDriveFold_(int raw) {
+    if (driveFoldRaw_ == raw) return;
+    driveFoldRaw_ = raw;
     applyTxPower_(txDriveLevel_.load(std::memory_order_relaxed));
     if (tuneDriveOverrideRaw_.load(std::memory_order_relaxed) >= 0)
         emit tuneDriveOverrideChanged();
@@ -3170,20 +3255,23 @@ int HL2Stream::reducedDriveRaw_(int requestedRaw) const {
     if (tuneEnabled_.load(std::memory_order_relaxed)) {
         const int over = tuneDriveOverrideRaw_.load(std::memory_order_relaxed);
         if (over >= 0)
-            effRaw = std::min({over, maxDriveRaw(), tuneFoldRaw_}); // the setpoint already is
+            effRaw = std::min(over, maxDriveRaw());   // the setpoint already is
     }
-    if (digitalDriveEnabled_.load(std::memory_order_relaxed)) {
-        const int m = txMode_.load(std::memory_order_relaxed);
-        if (m == 7 || m == 9)
-            effRaw = effRaw
-                   * digitalDrivePct_.load(std::memory_order_relaxed) / 100;
-    }
+    if (digitalCutOn_())
+        effRaw = effRaw
+               * digitalDrivePct_.load(std::memory_order_relaxed) / 100;
     return effRaw;
 }
 
+bool HL2Stream::digitalCutOn_() const {
+    if (!digitalDriveEnabled_.load(std::memory_order_relaxed)) return false;
+    const int m = txMode_.load(std::memory_order_relaxed);
+    return m == 7 || m == 9;
+}
+
 int HL2Stream::driveInUseRaw() const {
-    return std::min(reducedDriveRaw_(txDriveLevel_.load(std::memory_order_relaxed)),
-                    wattsDriveCeilingRaw_());
+    return std::min({reducedDriveRaw_(txDriveLevel_.load(std::memory_order_relaxed)),
+                     wattsDriveCeilingRaw_(), driveFoldRaw_});
 }
 
 void HL2Stream::applyTxPower_(int requestedRaw) {
@@ -3211,9 +3299,10 @@ void HL2Stream::applyTxPower_(int requestedRaw) {
     // setpoint) and the per-band watts ceiling below — the emitted drive is
     // always <= both.
     // Tune's own drive replaces the setpoint in the same step.
+    // A fold by the SWR or watts protection limits what comes out of all that.
     const int    effRaw  = reducedDriveRaw_(requestedRaw);
     const int    ceiling = wattsDriveCeilingRaw_();
-    const int    capped = std::min(effRaw, ceiling);
+    const int    capped = std::min({effRaw, ceiling, driveFoldRaw_});
     const double rv  = radioVolumeFor_(capped);
     // #170c — CW watts-cap fold.  On CW key-down the gateware SUBSTITUTES a
     // full-scale carrier for the WDSP TX-I/Q path (hl2_rtl_radio.v:1145,
@@ -3227,7 +3316,10 @@ void HL2Stream::applyTxPower_(int requestedRaw) {
     // the same total digital scaling SSB gets across the byte + fine stages),
     // so the coarse byte alone honours the cap.  Coarse-DAC quantisation errs
     // the folded byte LOW, so CW stays at/under the cap.  Uncapped CW is
-    // untouched (no surprise power change when the cap is off).  NOTE: TUN
+    // untouched (no surprise power change when the cap is off).  The KEY jack
+    // makes that carrier in every mode, so without MOX the byte is CW's in the
+    // others too; MOX brings the byte for the digital path (syncDriveByte_).
+    // NOTE: TUN
     // uses the postgen tone through y2_i (fixed gain ACTIVE, not the keyed
     // carrier), so capped TUN in CW mode sits a touch under the cap — safe;
     // refine with a CW-keyed servo learn (option B) if the operator wants it.
@@ -3236,8 +3328,7 @@ void HL2Stream::applyTxPower_(int requestedRaw) {
     // bypasses IQ fixed-gain. P2 streams host I/Q at unity (see below);
     // copying the fold would under-drive Brick/ANAN.
     const bool cwFold = !p2Path && capActive_()
-        && (txMode_.load(std::memory_order_relaxed) == 3      // WDSP CWL
-         || txMode_.load(std::memory_order_relaxed) == 4);    // WDSP CWU
+        && (cwModeSet_() || !mox_.load(std::memory_order_relaxed));
     // rv*rv folds the fine gain into the coarse byte; kCwCapHeadroom is a
     // conservative amplitude margin covering the coarse-DAC quantisation +
     // PA-curve residual so the folded byte lands UNDER the cap on any band.
@@ -3325,8 +3416,7 @@ void HL2Stream::setP2DrivePath(bool on) {
     if (was && !on)
         publishIoboardState();
     updateIoboardStatus();
-    syncPaHold_();
-    syncCwDrive_();
+    syncCwDrive_();                          // no hold there, and none of CW's filter
 }
 
 QString HL2Stream::txCalKey_(const QString &logical) const {
@@ -3753,12 +3843,17 @@ void HL2Stream::setTxDriveLevel(int level) {
     const int clamped = std::min(maxDriveRaw(), std::clamp(level, 0, 255));
     if (swrFolded_) swrFoldPreDrive_ = clamped;
     const int prev    = txDriveLevel_.exchange(clamped, std::memory_order_relaxed);
-    if (prev == clamped) return;
+    // Folded, prev is not what is stored: the same drive is a new setting then.
+    if (prev == clamped && !swrFolded_) {
+        emit txDriveSetByOperator(clamped);   // BandMemory: it counts against a band's that waits
+        return;
+    }
     // §5 (TX): prn->tx[0].drive_level (compose_case_10 C1).
     applyTxPower_(clamped);   // Stage 3 — RadioVolume drives the byte + fixed gain
     syncCwDrive_();
     QSettings().setValue(lyra::rig::scope::rigKey(QStringLiteral("tx/driveLevel")), clamped);
     emit txDriveLevelChanged(clamped);
+    emit txDriveSetByOperator(clamped);
     // Operator-facing percent for the log line (gateware actually
     // resolves to 16 coarse steps, but the percent is the operator's
     // mental model — quoting raw 0..255 in the log would be noise).
@@ -3910,12 +4005,19 @@ void HL2Stream::setXvtrSlots(lyra::ui::XvtrSlots *xvtrSlots) {
 void HL2Stream::applyPaWire() {
     if (lyra::wire::prn == nullptr)
         return;
-    const bool overlay =
-        xvtr_ && xvtr_->disablePaForRf(txFreqHz_.load(std::memory_order_relaxed));
-    paHeld_ = paHoldDue_();
-    lyra::wire::set_pa_on(paOn_.load(std::memory_order_relaxed) && !overlay, paHeld_);
-    // A key that is down transmits until the radio hears of it.
-    if (paHeld_) lyra::wire::send_pa_frame_next();
+    const auto xvtr = xvtrTx();
+    const bool off = xvtr.paHeldOff();
+    // Under a carrier, or a key that can make one, the PA only goes off: held, as that
+    // leaves the T/R relay alone.  The rest waits for receive (onHwPttPoll).
+    const bool wasOff = paOverlay_ || paOverlayDue_;
+    if (!transmitting_() && keyLine_() != KeyLine::Down) paOverlay_ = off;
+    paOverlayDue_ = paOverlay_ != off;
+    const bool moved = wasOff != (paOverlay_ || paOverlayDue_);
+    const bool was = std::exchange(paHeld_, paHoldDue_());
+    lyra::wire::set_pa_on(paOn_.load(std::memory_order_relaxed) && !paOverlay_, paHeld_ || off);
+    // A key that is down transmits until the radio hears of it.  And MOX or text that
+    // comes as a hold ends needs the PA there first, which a turn in the round could miss.
+    if (paHeld_ || was || moved) lyra::wire::send_pa_frame_next();
 }
 
 void HL2Stream::setPaHold_(PaHold why, bool on) {
@@ -3994,6 +4096,7 @@ void HL2Stream::setCwPitchHz(int hz) {
     const int c = std::clamp(hz, 200, 1500);
     if (c == cwPitchHz_.load(std::memory_order_relaxed)) return;
     cwPitchHz_.store(c, std::memory_order_relaxed);
+    syncXvtrTx_();
     if (auto* p = lyra::wire::prn) {
         // One pitch: the gateware HW sidetone runs at the CW pitch (no
         // separate sidetone-freq control).
@@ -4011,10 +4114,10 @@ void HL2Stream::setCwPitchHz(int hz) {
     emit txAnalyzerOffsetChanged(txAnalyzerOffsetHz());
 }
 
-int HL2Stream::txDdsHzForTune(quint32 dialHz) const {
+int HL2Stream::txDdsHzFor_(quint32 dialHz, bool tune) const {
     const int dial = static_cast<int>(dialHz);
     const int tm = txMode_.load(std::memory_order_relaxed);
-    if (!tuneEnabled_.load(std::memory_order_relaxed))
+    if (!tune)
         return dial + cwTxCarrierOffsetHz();
     // CW TUN: same NCO as keyed CW so the carrier sits on the marker.
     // SSB-style dial zero-beat would put TUN at the DDC centre, not the RX.
@@ -4059,8 +4162,8 @@ int HL2Stream::txAnalyzerOffsetHz() const {
     return nco - displayCenter;
 }
 
-void HL2Stream::setTuneEnabled(bool on) {
-    if (on && bandReplayRefuses(true)) return;
+bool HL2Stream::setTuneEnabled(bool on) {
+    if (on && bandReplayRefuses(true)) return tuneEnabled_.load(std::memory_order_relaxed);
     // Arms / disarms the tune carrier.  P4.b re-home: the carrier now
     // comes from the WDSP TXA output-side tone generator (postgen /
     // gen1) via txControl_.setTune — the Thetis TUN mechanism
@@ -4074,12 +4177,21 @@ void HL2Stream::setTuneEnabled(bool on) {
     // Drive % scales the on-air power.  NOT persisted (TUN is an explicit
     // gesture) and auto-cleared on every wire-MOX-off edge by the ctor's
     // self-wired safety.
+    // Under MOX it would move what is sent, and could carry it off a transverter's band.
+    if (on && !tuneEnabled_.load(std::memory_order_relaxed)
+        && xvtrChangeRefused(QStringLiteral("Tune"), xvtrTx_(/*tune=*/true)))
+        return false;
+    if (on && tuneMeetsKey_()) {
+        noteKeyRefused(lyra::engine::txrules::Source::Console, lyra::engine::txrules::Refusal::KeyHeld,
+                       /*tune=*/true);
+        return false;
+    }
     if (on && twoToneEnabled_.load(std::memory_order_relaxed))
         setTwoToneEnabled(false);
     if (on && noiseEnabled_.load(std::memory_order_relaxed))
         setNoiseEnabled(false);
     const bool prev = tuneEnabled_.exchange(on, std::memory_order_relaxed);
-    if (prev == on) return;
+    if (prev == on) return on;
     // Forward to the registered postgen callback (no-op if TX control
     // not yet registered — same pattern as the other setters).
     {
@@ -4090,6 +4202,7 @@ void HL2Stream::setTuneEnabled(bool on) {
         }
         if (fwd) fwd(on);
     }
+    syncXvtrTx_();
     // P4.b TUN zero-beat: re-push the TX NCO so the ∓cw_pitch DDS offset
     // is applied (on) / removed (off) — txDdsHzForTune reads the
     // tuneEnabled_ just set above.  Pairs with the ±cw_pitch postgen tone
@@ -4111,27 +4224,16 @@ void HL2Stream::setTuneEnabled(bool on) {
     }
     emit tuneEnabledChanged(on);
     syncCwDrive_();                          // MOX that stays on after it isn't Tune
-    // TUN while already keyed: a prior watts/SWR fold cut live drive and
-    // lit PROT. armSwrProtect only runs on the MOX-on edge, so MOX-then-
-    // Tune left the servo walking a ceiling the folded drive never reached.
-    // Restore the operator set point so the cap ceiling is the only limiter.
-    if (on && moxActive_) {
-        restoreFoldedDriveSafely_();
-        if (swrProtectTripped_) {
-            swrProtectTripped_ = false;
-            emit swrProtectTrippedChanged(false);
-        }
-        if (!swrProtectReason_.isEmpty()) {
-            swrProtectReason_.clear();
-            emit swrProtectReasonChanged(swrProtectReason_);
-        }
-    }
+    // TUN while already keyed, on or off, leaves a watts/SWR fold and its PROT
+    // lamp as they are: it is no key-down, and the antenna is the same one.
+    // tickCapServo_ learns nothing from the folded drive.
     // P4.b TUN display-honesty: tell the panadapter the NCO−dial offset so
     // its TX-state crop renders the carrier at the dial (on the marker).
     emit txAnalyzerOffsetChanged(txAnalyzerOffsetHz());
     safetyLog(QStringLiteral("TX: tune-carrier -> %1")
               .arg(on ? QStringLiteral("ARMED  (WDSP postgen single tone, ±1 kHz per sideband — emits while MOX active)")
                       : QStringLiteral("disarmed (postgen stopped)")));
+    return tuneEnabled_.load(std::memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------
@@ -4492,11 +4594,18 @@ void HL2Stream::requestMoxFromHwPtt(bool on) {
 // in after a per-unit bench check).
 void HL2Stream::onHwPttPoll() {
     if (lyra::wire::prn == nullptr) return;          // stream torn down
+    if (ocPinsDue_) updateOcPattern();
+    if (paOverlayDue_) applyPaWire();
+    pollFilterMove_();
     // Until the key is up: the hold, text's way in and what the operator was told all
     // wait for that.
-    if (keyBlock_ == KeyBlock::Release || !cwMayKey_.load(std::memory_order_relaxed))
+    if (keyBlock_ == KeyBlock::Release || !cwMayKey_.load(std::memory_order_relaxed)
+        || keyRefused_ == lyra::engine::txrules::Refusal::KeyHeld)
         syncKeyBlock_();
     const bool wasUp = std::exchange(keyUpAtPoll_, keyLine_() == KeyLine::Up);
+    const bool tip = ep6JackKeys_.load(std::memory_order_relaxed);
+    const bool tipWas = std::exchange(lastJackKeys_, tip);
+    if (tip && !tipWas && keyBlock_ == KeyBlock::None) endXvtrStopped_();
 
     // Key-jack diagnostic.  Log the radio's raw PTT / dash / dot input bits
     // once at session start and on every change, whether or not the HW-PTT
@@ -4550,9 +4659,11 @@ void HL2Stream::onHwPttPoll() {
             setCwKeyingActive(false);
         }
         // The CW watch runs all the time in CW.  The KEY jack keys the radio in
-        // the other modes too, and there RF without MOX is what shows it.
-        if (cwMode || cwWatch_ != CwWatch::Idle
-            || (!hostKeyed_() && fwdPowerW() >= kCwKeyDetectW))
+        // the other modes too, and there the key line shows it, unless that is the
+        // foot switch of this MOX.  Without MOX its RF does where the line can't.
+        if (cwMode || cwWatch_ != CwWatch::Idle || tip
+            || (hostKeyed_() ? keyLine_() == KeyLine::Down && !lineKeysMox_()
+                             : cwLineDown_() || fwdPowerW() >= kCwKeyDetectW))
             startCwWatch_();
     }
     // #105 CW (Thetis QSK / firmware keyer) — the HL2's internal CW keyer
@@ -4592,12 +4703,16 @@ void HL2Stream::onHwPttPoll() {
         // Gate closed (opt-in off) OR QSK CW — keep lastHwPttLevel_ tracking
         // the wire so a re-enable / mode change doesn't fire a spurious edge.
         const bool was = std::exchange(lastHwPttLevel_, lyra::wire::prn->ptt_in != 0);
-        // The KEY jack asks nobody, so this is where a press of it is refused.
+        // The KEY jack asks nobody, so this is where a press of it is refused.  Where the
+        // line always reads high, only the key tip shows one.
         // Once is enough: a paddle presses many times.
-        using lyra::engine::txrules::Source;
-        if (lastHwPttLevel_ && !was && keyBlock_ == KeyBlock::Locked
-            && keyDownRefusal(Source::FootSwitch) != keyRefused_)
-            noteKeyRefused(Source::FootSwitch, keyDownRefusal(Source::FootSwitch));
+        using namespace lyra::engine::txrules;
+        const bool line = lastHwPttLevel_ && !was && cwLineTrusted_.load(std::memory_order_relaxed);
+        if ((line || (tip && !tipWas))
+            && (keyBlock_ == KeyBlock::Locked || (cwFilterHeld_ && paHoldDue_() && !requestedMox_))) {
+            const Refusal why = keyDownRefusal(Source::FootSwitch, /*cw=*/true);
+            if (why != Refusal::None && why != keyRefused_) noteKeyRefused(Source::FootSwitch, why);
+        }
         return;
     }
     const bool now = (lyra::wire::prn->ptt_in != 0);
@@ -4879,12 +4994,44 @@ double HL2Stream::rx1ShiftHz() const {
     return double(eff - center);
 }
 
-lyra::engine::txrules::GateInput HL2Stream::locks_() const {
+lyra::engine::txrules::XvtrTx HL2Stream::xvtrTxAt_(quint32 aHz, quint32 txHz, bool shift, bool tune) const {
+    if (!xvtr_) return {};
+    const int tm = txMode_.load(std::memory_order_relaxed);
+    return lyra::engine::txrules::xvtrTx(xvtr_->txEnd(aHz), xvtr_->txEnd(txHz),
+                                         xvtr_->txEnd(txDdsHzFor_(txHz, tune)),
+                                         /*dialSent=*/tune && !txModeIsCw(tm), shift);
+}
+
+lyra::engine::txrules::XvtrTx HL2Stream::xvtrTx_(bool tune) const {
+    return xvtrTxAt_(rx1FreqHz_.load(std::memory_order_relaxed),
+                     txFreqHz_.load(std::memory_order_relaxed), rptShift_(), tune);
+}
+
+lyra::engine::txrules::XvtrTx HL2Stream::xvtrTx() const {
+    return xvtrTx_(tuneEnabled_.load(std::memory_order_relaxed));
+}
+
+void HL2Stream::syncXvtrTx_() {
+    const auto now = xvtrTx();
+    const bool onAir = transmitting_();
+    // Always: open() and close() end Tune without coming here, so what was seen can be old.
+    applyPaWire();
+    if (std::exchange(xvtrSeen_, now) == now) return;
+    // The mode, the pitch or the repeater shift, which aren't refused.
+    if (onAir && lyra::engine::txrules::isXvtr(now.why)) stopForXvtr_(now.why);
+    else syncKeyBlock_();
+}
+
+lyra::engine::txrules::GateInput HL2Stream::locks_(bool tune) const {
+    using lyra::engine::txrules::Refusal;
     lyra::engine::txrules::GateInput in;
     in.txEnabled = txEnabled_;
     in.txInhibit = txInhibit_;           // #94 External TX Inhibit
     in.convertLockout = convertLockout_; // #201 TX ⇄ MP4 convert lockout
-    in.xvtrRxOnly = xvtr_ && xvtr_->rxOnlyForRf(txFreqHz_.load(std::memory_order_relaxed));
+    const Refusal xvtr = xvtrTx_(tune || tuneEnabled_.load(std::memory_order_relaxed)).why;
+    in.xvtrRxOnly = xvtr == Refusal::XvtrRxOnly;
+    in.xvtrOutside = xvtr == Refusal::XvtrOutside;
+    in.xvtrShift = xvtr == Refusal::XvtrShift;
     in.elevenRxOnly = txBlockedOnEleven();
     in.bandReplay = bandReplayOn();
     in.cwDriveZero = cwDriveZero_();
@@ -4893,45 +5040,80 @@ lyra::engine::txrules::GateInput HL2Stream::locks_() const {
 }
 
 lyra::engine::txrules::Refusal
-HL2Stream::keyDownRefusal(lyra::engine::txrules::Source gate, bool forTune) const {
-    auto in = locks_();
-    if (forTune) in.cwDriveZero = false;     // paHoldDue_ keeps the KEY jack off the air
+HL2Stream::keyDownRefusal(lyra::engine::txrules::Source gate, bool cw, bool tune) const {
+    using lyra::engine::txrules::Source;
+    auto in = locks_(tune);
+    const bool foot = gate == Source::FootSwitch;
+    const bool tip = ep6JackKeys_.load(std::memory_order_relaxed);
+    // A key at the radio is CW in any mode, also where its line is taken for a foot switch.
+    in.cwFilter = (cw || gate == Source::CwKeyer || gate == Source::SerialCwKey || (foot && tip))
+        && cwFilterDiffers_();
+    in.cwXit = in.cwFilter && cwXitDiffers_();
+    if (tune) in.cwDriveZero = false;        // paHoldDue_ keeps the KEY jack off the air
     // MOX gets the PA in spite of a hold, and under MOX the radio sends a key that is
     // down as a full carrier: nothing of the host's keys until it is up.  A foot
     // switch puts its own press on the line, so there only the key tip says so;
     // onHwPttPoll sees to it that the press is a new one.
     if (keyBlock_ == KeyBlock::Release || cwWatch_ == CwWatch::Stopped)
-        in.keyHeld = gate == lyra::engine::txrules::Source::FootSwitch
-            ? ep6JackKeys_.load(std::memory_order_relaxed) : keyLine_() == KeyLine::Down;
+        in.keyHeld = foot ? tip : keyLine_() == KeyLine::Down;
+    // Held for CW's filter the same, but sideband goes on as ever there: a foot switch
+    // that was let go just now is no key.
+    else if (cwFilterHeld_ && !hostKeyed_())
+        in.keyHeld = tip || (!foot && keyLine_() == KeyLine::Down
+                             && (cwLineDown_() || !cwLineTrusted_.load(std::memory_order_relaxed)));
+    else if (filterMoving_ && !hostKeyed_())
+        in.keyHeld = keyClosedInMove_();
+    in.keyHeld = in.keyHeld || (tune && tuneMeetsKey_());
     return lyra::engine::txrules::keyDownGate(gate, in);
 }
 
-bool HL2Stream::keyDownAllowed(lyra::engine::txrules::Source gate, bool forTune) {
-    const auto r = keyDownRefusal(gate, forTune);
+bool HL2Stream::keyDownAllowed(lyra::engine::txrules::Source gate, bool cw, bool tune) {
+    const auto r = keyDownRefusal(gate, cw, tune);
     if (r == lyra::engine::txrules::Refusal::None) {
+        // VOX comes back by itself, before anybody has read it.
+        if (gate != lyra::engine::txrules::Source::Vox) xvtrStopped_ = false;
+        // Refused for Tune only: it is said until something may key.
+        if (std::exchange(keyRefusedTune_, false)) keyRefused_ = r;
         syncKeyBlock_();                     // so cwMayKey_ says so before any text is queued
         return true;
     }
-    noteKeyRefused(gate, r);
+    noteKeyRefused(gate, r, tune || tuneEnabled_.load(std::memory_order_relaxed));
     safetyLog(QStringLiteral("TX: keying BLOCKED (%1) — %2")
                   .arg(QLatin1String(lyra::engine::txrules::sourceName(gate)),
                        QString::fromUtf8(lyra::engine::txrules::reasonText(r))));
+    // Tune was armed for it and can be all that is in the way.  Left on, it would keep the
+    // transverter locked, and go on the air with the next MOX after that.
+    if (lyra::engine::txrules::isXvtr(r) && !hostKeyed_() && tuneEnabled_.load(std::memory_order_relaxed))
+        setTuneEnabled(false);
     return false;
 }
 
 void HL2Stream::noteKeyRefused(lyra::engine::txrules::Source gate,
-                               lyra::engine::txrules::Refusal why) {
+                               lyra::engine::txrules::Refusal why, bool tune) {
     using namespace lyra::engine::txrules;
     // MCP tells its client, and a waterfall ID comes by itself: the operator
     // pressed nothing.
     if (why == Refusal::BandReplay) emit bandReplayRefused(true);
     if (gate == Source::Mcp || gate == Source::WaterfallId) return;
+    // Outside CW no text would go out anyway; a key at the radio would.
+    const int tm = txMode_.load(std::memory_order_relaxed);
+    if (isCwFilter(why) && gate != Source::FootSwitch && !(tm == 3 || tm == 4)) return;
     if (why == Refusal::KeyHeld && cwWatch_ == CwWatch::Stopped
         && cwLineTrusted_.load(std::memory_order_relaxed))
         tellCwKeyDown_();
+    const bool closed = tune && why == Refusal::KeyHeld && tuneMeetsKey_();
     keyRefused_ = why;
-    keyRefusedItself_ = gate == Source::FootSwitch;
+    keyRefusedItself_ = gate == Source::FootSwitch || closed;
+    keyRefusedTune_ = tune && (isXvtr(why) || closed);
+    xvtrStopped_ = false;
     syncKeyBlock_();
+}
+
+bool HL2Stream::tuneMeetsKey_() const {
+    return !cwModeSet_() && !tuneEnabled_.load(std::memory_order_relaxed) && paHoldDue_()
+        && (hostKeyed_() || driveZero_())        // in receive the other holds are the gate's own
+        && (ep6JackKeys_.load(std::memory_order_relaxed)
+            || (keyLine_() == KeyLine::Down && !lineKeysMox_()));
 }
 
 HL2Stream::KeyLine HL2Stream::keyLine_() const {
@@ -4949,40 +5131,129 @@ HL2Stream::KeyLine HL2Stream::keyLine_() const {
         ? KeyLine::Up : KeyLine::Unknown;
 }
 
+bool HL2Stream::cwFilterDiffers_() const {
+    if (onProtocol2_()) return false;
+    const auto row = [this](quint32 rf) { return ocBitsFor_(rf, /*transmitting=*/true, filterBoardEnabled_); };
+    return lyra::engine::txrules::cwNeedsOtherFilter(row(rx1FreqHz_.load(std::memory_order_relaxed)),
+                                                     row(txFreqHz_.load(std::memory_order_relaxed)));
+}
+
+bool HL2Stream::cwXitDiffers_() const {
+    const auto row = [this](quint32 rf) { return ocBitsFor_(rf, /*transmitting=*/true, filterBoardEnabled_); };
+    const quint32 a = rx1FreqHz_.load(std::memory_order_relaxed);
+    return cwFilterDiffers_()
+        && row(a) == row(splitEnabled_.load(std::memory_order_relaxed)
+                             ? vfoBHz_.load(std::memory_order_relaxed) : a);
+}
+
+void HL2Stream::filterMoves_() {
+    if (!running_.load(std::memory_order_relaxed) || onProtocol2_()) return;
+    moveLineLow_ = (filterMoving_ && moveLineLow_) || !cwLineDown_();
+    filterMoving_ = true;
+    filterMovedMs_ = cwClock_.elapsed();
+    if (cwKeyer_) cwKeyer_->setHeld(true);
+}
+
+bool HL2Stream::keyClosedInMove_() const {
+    // A line that was high before can be the CW hang, and one that keys MOX a foot
+    // switch: there only the key tip says so.
+    return ep6JackKeys_.load(std::memory_order_relaxed)
+        || (moveLineLow_ && cwLineDown_() && !lineKeysMox_());
+}
+
+void HL2Stream::pollFilterMove_() {
+    if (!filterMoving_) return;
+    // A key that closed meanwhile has to be let go first, as after TX off, or it would go
+    // on the air in the middle.  Held for CW's filter, that sees to it.
+    const bool closed = keyBlock_ == KeyBlock::None && !cwFilterHeld_ && !hostKeyed_()
+        && keyClosedInMove_();
+    if (closed) {
+        keyBlock_ = KeyBlock::Release;
+        keyRefused_ = lyra::engine::txrules::Refusal::KeyHeld;
+        keyRefusedItself_ = true;
+    }
+    moveLineLow_ = moveLineLow_ || !cwLineDown_();
+    // MOX is on its way, or was called off: its own pins are moving.
+    const bool moxMoves = fsmRunning_ && !mox_.load(std::memory_order_relaxed);
+    const bool over = !moxMoves && cwClock_.elapsed() - filterMovedMs_ >= kFilterMoveMs;
+    if (over) filterMoving_ = false;
+    if (closed || over) syncKeyBlock_();
+    if (over && cwKeyer_) cwKeyer_->setHeld(false);      // after cwMayKey_
+}
+
+bool HL2Stream::radioKeys_() const {
+    if (!running_.load(std::memory_order_relaxed) || lyra::wire::prn == nullptr || onProtocol2_()
+        || paHoldDue_())
+        return false;
+    // The watch has a dash contact and a straight key too, by their RF.  Quiet for longer
+    // than the gaps in a letter, the operator is listening.
+    return cwxKeyDown_.load(std::memory_order_relaxed) || cwxPttDown_.load(std::memory_order_relaxed)
+        || cwKeyerBusy() || ep6JackKeys_.load(std::memory_order_relaxed)
+        || (cwWatch_ == CwWatch::Over && cwQuietMs_ < kCwKeyUpMs);
+}
+
 void HL2Stream::syncKeyBlock_() {
     using namespace lyra::engine::txrules;
-    // Every lock, but not a key that is only still down.
-    if (keyDownGate(Source::Console, locks_()) != Refusal::None) {
+    const bool wasFilter = std::exchange(cwFilterHeld_, cwFilterDiffers_());
+    if (cwFilterHeld_ && !wasFilter && keyBlock_ == KeyBlock::None) keyWasHeld_ = false;
+    // Every lock, but not a key that is only still down.  And 0% drive, which outside CW
+    // locks the KEY jack only.
+    if (keyDownGate(Source::Console, locks_()) != Refusal::None || driveZero_()) {
         if (keyBlock_ != KeyBlock::Locked) keyWasHeld_ = false;
         keyBlock_ = KeyBlock::Locked;
-    } else if (keyBlock_ != KeyBlock::None) {
-        const KeyLine line = keyLine_();
-        const bool first = std::exchange(keyBlock_, KeyBlock::Release) == KeyBlock::Locked;
+    } else if (keyBlock_ != KeyBlock::None || (wasFilter && !cwFilterHeld_)) {
+        // A line that keys MOX just now is a foot switch, unless the key tip says otherwise.
+        const bool foot = requestedMox_ && lineKeysMox_() && !ep6JackKeys_.load(std::memory_order_relaxed);
+        const KeyLine line = foot ? KeyLine::Up : keyLine_();
+        const bool first = std::exchange(keyBlock_, KeyBlock::Release) != KeyBlock::Release;
         if (line == KeyLine::Up) keyBlock_ = KeyBlock::None;
         else if (first && line == KeyLine::Down) {
             keyRefused_ = Refusal::KeyHeld;
             keyRefusedItself_ = true;
+            // MOX gets the PA again now, and the key would have it at once.
+            keyUnderHold_ = paHeld_ && mox_.load(std::memory_order_relaxed);
         }
     }
-    cwMayKey_.store(keyDownRefusal(Source::CwKeyer) == Refusal::None, std::memory_order_relaxed);
-    setPaHold_(kPaHoldKeyBlocked, keyBlock_ != KeyBlock::None);
+    if (keyBlock_ != KeyBlock::Release) keyUnderHold_ = false;
+    cwMayKey_.store(!filterMoving_ && keyDownRefusal(Source::CwKeyer) == Refusal::None,
+                    std::memory_order_relaxed);
+    // Both at once: one after the other would give the PA back in between.
+    paHolds_ = (paHolds_ & ~unsigned(kPaHoldKeyBlocked | kPaHoldCwFilter | kPaHoldFilterMoves))
+        | (keyBlock_ != KeyBlock::None ? kPaHoldKeyBlocked : 0u)
+        | (cwFilterHeld_ ? kPaHoldCwFilter : 0u)
+        | (filterMoving_ ? kPaHoldFilterMoves : 0u);
+    syncPaHold_();
     // What the operator was told follows what is in the way now.
-    if (keyRefused_ != Refusal::None) keyRefused_ = keyDownRefusal(Source::Console);
-    const QString text = QString::fromUtf8(keyRefused_ == Refusal::KeyHeld && keyRefusedItself_
-                                               ? heldKeyText() : operatorText(keyRefused_));
+    if (keyRefused_ != Refusal::None)
+        keyRefused_ = keyDownRefusal(isCwFilter(keyRefused_) ? Source::CwKeyer : Source::Console,
+                                     /*cw=*/false, keyRefusedTune_);
+    tellRefused_();
+}
+
+void HL2Stream::tellRefused_() {
+    using namespace lyra::engine::txrules;
+    if (!transmitting_()) changeRefused_ = false;
+    // Why it stopped comes before the key that has to be let go for that.
+    QString text = QString::fromUtf8(xvtrStopped_ ? xvtrStoppedText()
+                                     : keyRefused_ == Refusal::KeyHeld && keyRefusedItself_
+                                         ? heldKeyText() : operatorText(keyRefused_));
+    // Why nothing keys matters more than why a filter didn't switch.
+    if (text.isEmpty() && changeRefused_) text = QString::fromUtf8(changeRefusedText());
     if (text == keyRefusedText_) return;
     keyRefusedText_ = text;
     emit keyRefusedTextChanged(keyRefusedText_);
 }
 
+void HL2Stream::disarmTestSignals_() {
+    if (twoToneEnabled_.load(std::memory_order_relaxed)) setTwoToneEnabled(false);
+    if (tuneEnabled_.load(std::memory_order_relaxed)) setTuneEnabled(false);
+    if (noiseEnabled_.load(std::memory_order_relaxed)) setNoiseEnabled(false);
+}
+
 void HL2Stream::stopForLock_() {
     if (requestedMox_ || mox_.load(std::memory_order_relaxed)) requestMox(false);
-    // Not on the air yet: no MOX-off comes to disarm these, and the next MOX would
-    // key them.
-    if (!mox_.load(std::memory_order_relaxed)) {
-        if (twoToneEnabled_.load(std::memory_order_relaxed)) setTwoToneEnabled(false);
-        if (tuneEnabled_.load(std::memory_order_relaxed)) setTuneEnabled(false);
-    }
+    // Not on the air: no MOX-off comes to disarm these, and the next MOX would key them.
+    if (!mox_.load(std::memory_order_relaxed)) disarmTestSignals_();
     // The CW keyer and a serial CW key drive cwx around MOX: drop them too, and first
     // shut the door, or an element that is on its way could still come after it.
     cwMayKey_.store(false, std::memory_order_relaxed);
@@ -5000,6 +5271,31 @@ void HL2Stream::syncCwDrive_() {
     } else {
         stopForLock_();
     }
+}
+
+void HL2Stream::stopForXvtr_(lyra::engine::txrules::Refusal why) {
+    using namespace lyra::engine::txrules;
+    // A dash contact or a straight key on a line that can't show it: only its RF did.
+    const bool unseen = cwWatch_ == CwWatch::Over && keyLine_() != KeyLine::Down
+        && !cwLineTrusted_.load(std::memory_order_relaxed);
+    // As by a lock, also when none is left behind: a key that is down has to be let go.
+    if (keyBlock_ != KeyBlock::Locked) keyWasHeld_ = false;
+    keyBlock_ = KeyBlock::Locked;
+    xvtrStopped_ = why == Refusal::None;
+    if (xvtrStopped_) xvtrStoppedTimer_.start();
+    else {
+        safetyLog(QStringLiteral("TX: stopped — %1").arg(QString::fromUtf8(reasonText(why))));
+        keyRefused_ = why;
+        keyRefusedItself_ = keyRefusedTune_ = false;
+    }
+    stopForLock_();
+    if (unseen)
+        stopCwKeying_(QString::fromUtf8(xvtrStopped_ ? xvtrStoppedText() : operatorText(why)) + QLatin1Char(' '),
+                      QString(), QStringLiteral("Turn TX off and on to key again."));
+}
+
+void HL2Stream::endXvtrStopped_() {
+    if (std::exchange(xvtrStopped_, false)) tellRefused_();
 }
 
 void HL2Stream::setTxEnabled(bool on) {
@@ -5027,8 +5323,11 @@ void HL2Stream::requestMox(bool on, PttSource source,
     // (on=false) ALWAYS passes so an in-flight TX can always fall back to RX.
     const bool forTune = tuneEnabled_.load(std::memory_order_relaxed)
         && gate != lyra::engine::txrules::Source::FootSwitch;
-    if (on && !keyDownAllowed(gate, forTune)) return;
-    requestedMox_ = on;
+    if (on && !keyDownAllowed(gate, /*cw=*/false, forTune)) return;
+    const bool wasRequested = std::exchange(requestedMox_, on);
+    // Let go before the wire has MOX: no MOX-off comes to disarm these, and the next
+    // MOX would send them.
+    if (!on && wasRequested && !mox_.load(std::memory_order_relaxed)) disarmTestSignals_();
     afterKeyup_ = nullptr;   // a later key or unkey replaces a waiting one
     // Task #33 — Thetis-faithful PTT-source tracking (working
     // reference at TCIServer.cs:3537 routes TCI MOX through a
@@ -5152,6 +5451,7 @@ void HL2Stream::fsmKeydownPostMox() {
     // Lyra collapses HdwMOXChanged + cmaster.Mox into ONE atomic
     // since the EP2 packer's C0-bit-0 emission IS XmitBit.
     mox_.store(true, std::memory_order_release);
+    syncPaHold_();     // the PA goes on ahead of the bit: a datagram that has the bit has both
     // §5 control-plane mapping (TX): the verbatim write_main_loop_hl2
     // (compose_case_0 C0 + the writer's `!XmitBit ⇒ memset(outIQbufp)`
     // gate) reads the GLOBAL XmitBit — NOT mox_, the FSM atomic the
@@ -5161,6 +5461,7 @@ void HL2Stream::fsmKeydownPostMox() {
     // mic→TXA→OutBound(1) modulator I/Q reach the wire.  Set alongside
     // mox_ so the §15.25 keydown ordering already in place governs it.
     lyra::wire::XmitBit = 1;
+    syncDriveByte_();                  // before any I/Q, which waits for rf_delay
     refreshPsWire();
 
     // §15.25 keydown ordering CORRECTED 2026-06-09 per Thetis
@@ -5245,6 +5546,8 @@ void HL2Stream::fsmKeyupPostSpace() {
         // The safety timer may be what asked for this keyup.  It fires once,
         // so TX that stays on needs it armed again.
         if (txSafetyTimer_ && !txSafetyTimer_->isActive()) armTxSafetyTimer();
+        // The same for a protection cut, which stopped its own check.
+        if (swrEvalTimer_ && !swrEvalTimer_->isActive()) armSwrProtect();
         fsmRunning_ = false;
         return;
     }
@@ -5324,6 +5627,7 @@ void HL2Stream::fsmKeyupTxOff() {
     //     the HL2 gateware sees as PTT-out drop + T/R relay release.
     setInjectTxIq(false);
     mox_.store(false, std::memory_order_release);
+    syncDriveByte_();
     // §5 control-plane mapping (TX): drop the wire MOX gate alongside
     // mox_ — the writer resumes `!XmitBit ⇒ memset(outIQbufp)` so TX I/Q
     // goes silent.  Fires AFTER the keyup TXA-stop blocking flush +
@@ -5331,6 +5635,7 @@ void HL2Stream::fsmKeyupTxOff() {
     // the wire while XmitBit was still 1.
     lyra::wire::XmitBit = 0;
     refreshPsWire();
+    emit carrierDown();
     // ptt_out_delay (Thetis line 30377-30378) gives the hardware T/R
     // relay time to physically switch back to RX before any RX-side
     // restoration logic runs.  Then fsmKeyupSettled does cleanup.
@@ -5890,21 +6195,19 @@ void HL2Stream::setAttOnTxDb(int db) {
         setTxStepAttnDb(clamped);
 }
 
-// #169 — SWR-protection operator surface.  Persist + emit; the enable
-// setter also arms / stands down the live evaluator if keyed right now.
+// #169 — SWR-protection operator surface.  Persist + emit; switched on while
+// keyed, the evaluator starts a fresh window.  Switched off it runs on: the
+// watts cap and Tune's cap servo are in it too, and it looks at the switch
+// itself before it judges SWR.
 void HL2Stream::setSwrProtectEnabled(bool on) {
     if (on == swrProtectEnabled_) return;
     swrProtectEnabled_ = on;
     QSettings().setValue(QStringLiteral("tx/swrProtectEnabled"), on);
     emit swrProtectEnabledChanged(on);
-    if (mox_.load(std::memory_order_relaxed)) {
-        if (on) {                       // armed mid-TX: start a fresh window
-            swrTicks_ = 0;
-            swrOverTicks_ = 0;
-            if (swrEvalTimer_) swrEvalTimer_->start(kSwrEvalIntervalMs);
-        } else if (swrEvalTimer_) {     // disabled mid-TX: stand down
-            swrEvalTimer_->stop();
-        }
+    if (on && mox_.load(std::memory_order_relaxed)) {
+        swrTicks_ = 0;
+        swrOverTicks_ = 0;
+        if (swrEvalTimer_) swrEvalTimer_->start(kSwrEvalIntervalMs);
     }
     safetyLog(QStringLiteral("TX SWR protect -> %1")
               .arg(on ? QStringLiteral("ON (%1:1)")
@@ -6090,6 +6393,7 @@ void HL2Stream::ensureCwKeyer() {
         });
     if (cwTerminal_.load(std::memory_order_relaxed))
         cwKeyer_->setHoldAfter(true);
+    cwKeyer_->setHeld(filterMoving_);
     cwKeyer_->setDrainFn([this] {
         QMetaObject::invokeMethod(this, [this] { emit cwMacrosDrained(); },
                                   Qt::QueuedConnection);
@@ -6138,6 +6442,7 @@ bool HL2Stream::setCwxKey(bool down) {
 bool HL2Stream::setCwxPtt(bool on) {
     if (on && !cwMayKey_.load(std::memory_order_relaxed)) return false;
     const bool prev = cwxPttDown_.exchange(on, std::memory_order_relaxed);
+    if (on && !prev) p2CwBegan_.store(true, std::memory_order_relaxed);
     if (prev != on) noteCwEdge();
     queueP2CwCarrier();
     auto* p = lyra::wire::prn;
@@ -6213,9 +6518,12 @@ void HL2Stream::applyP2CwCarrier() {
     }
     // Only the start of a message raises MOX: after MOX off in the middle, the
     // elements still on their way must not key again.
-    const bool starts = !std::exchange(p2CwText_, hold) && hold;
+    // The keyer can end one text and start the next before this looks, so the start
+    // is its word too, and p2CwRaisedMox_ can still be the last one's.
+    const bool began = p2CwBegan_.exchange(false, std::memory_order_relaxed);
+    const bool starts = (!std::exchange(p2CwText_, hold) || began) && hold;
     if (hold) {
-        if (starts && !p2CwRaisedMox_ && !requestedMox_) {
+        if (starts && !requestedMox_) {
             p2CwRaisedMox_ = true;
             requestMox(true);
             if (!requestedMox_) {
@@ -6266,19 +6574,39 @@ void HL2Stream::updateTxDisplayActive() {
     emit txDisplayActiveChanged(v);
 }
 
-void HL2Stream::sendCw(const QString& text) {
-    sendCw(text, lyra::engine::txrules::Source::CwKeyer);
+bool HL2Stream::sendCw(const QString& text) {
+    return sendCw(text, lyra::engine::txrules::Source::CwKeyer);
 }
 
-void HL2Stream::sendCw(const QString& text, lyra::engine::txrules::Source gate) {
+bool HL2Stream::sendCw(const QString& text, lyra::engine::txrules::Source gate) {
+    return sendCw_(text, gate, false);
+}
+
+bool HL2Stream::sendCwMacro(const QString& text, const void* owner) {
+    const QString typed = text.trimmed();
+    if (typed.isEmpty()) {                  // it keys nothing, so there is nothing to refuse
+        if (cwKeyer_) cwKeyer_->space(cwKeyerSpeedWpm_, owner);
+        return false;
+    }
+    return sendCw_(text, lyra::engine::txrules::Source::CwKeyer, typed.size() == 1, owner);
+}
+
+bool HL2Stream::sendCw_(const QString& text, lyra::engine::txrules::Source gate, bool letterGap,
+                        const void* owner) {
     const int tm = txMode_.load(std::memory_order_relaxed);
-    if (!(tm == 3 || tm == 4)) return;      // CW mode only (cw_enable gate)
-    if (text.isEmpty()) return;
+    if (!(tm == 3 || tm == 4)) return false;   // CW mode only (cw_enable gate)
+    if (text.isEmpty()) return false;
     // The keyer drives cwx / cwx_ptt itself, around requestMox: gate it here.
-    if (!keyDownAllowed(gate)) return;
-    if (!startCwSend_()) return;
+    if (!keyDownAllowed(gate, /*cw=*/true)) return false;
+    if (!startCwSend_()) return false;
     ensureCwKeyer();
-    cwKeyer_->send(text.toStdString(), cwKeyerSpeedWpm_, cwKeyerWeight_);
+    using Gap = lyra::tx::CwKeyer::Gap;
+    return cwKeyer_->send(text.toStdString(), cwKeyerSpeedWpm_, cwKeyerWeight_,
+                          letterGap ? Gap::Letter : Gap::Word, owner);
+}
+
+void HL2Stream::dropCwFrom(const void* owner) {
+    if (cwKeyer_) cwKeyer_->dropFrom(owner);
 }
 
 void HL2Stream::abortCw() {
@@ -6294,6 +6622,17 @@ void HL2Stream::dropCwKeying() {
 
 bool HL2Stream::cwKeyerBusy() const noexcept {
     return cwKeyer_ && cwKeyer_->busy();
+}
+
+bool HL2Stream::keyedNow() const noexcept {
+    constexpr auto r = std::memory_order_relaxed;
+    return mox_.load(std::memory_order_acquire) || cwxPttDown_.load(r) || cwxKeyDown_.load(r)
+        || ep6JackKeys_.load(r) || (cwLineTrusted_.load(r) && !ep6KeyUp_.load(r));
+}
+
+bool HL2Stream::keyedOrAbout() const {
+    return keyedNow() || hostKeyed_() || fsmRunning_ || cwKeyerBusy() || cwKeyingActive_
+        || cwWatch_ == CwWatch::Over;
 }
 
 void HL2Stream::noteEp6Header_(const lyra::wire::Ep6Telemetry& t) {
@@ -6339,6 +6678,32 @@ void HL2Stream::noteEp6Header_(const lyra::wire::Ep6Telemetry& t) {
     ep6Headers_.fetch_add(1, std::memory_order_release);   // last: the watch reads it first
 }
 
+// Forward and reverse are read at different moments, so at each edge of an
+// element they can be wrong together, either way.  So a verdict counts only
+// from when it has held for kCwVerdictNs in the same element.
+bool HL2Stream::CwDwell::over(int now, qint64 ns, qint64 dwellNs, qint64 clearNs) {
+    if (now == 0) {                              // a gap: neither good nor bad
+        verdict = 0;
+        return false;
+    }
+    if (now != verdict) {
+        verdict = now;
+        verdictNs = 0;
+        return false;
+    }
+    verdictNs += ns;
+    const qint64 counts = std::min(ns, verdictNs - kCwVerdictNs);
+    if (counts <= 0) return false;
+    if (now < 0) {
+        goodNs += counts;
+        if (goodNs >= clearNs) badNs = 0;
+        return false;
+    }
+    goodNs = 0;
+    badNs += counts;
+    return badNs >= dwellNs;
+}
+
 // evalSwrProtect's rules, over many short elements: its dwell needs one unbroken
 // 200 ms, which no dit has.  Under MOX both run, and an act by either starts both
 // dwells again.
@@ -6347,8 +6712,8 @@ void HL2Stream::noteCwPair_(double fwdW, double revW, qint64 ns) {
     const quint32 order = cwSwrOrder_.load(std::memory_order_acquire);
     if (order != m.order) {
         m.order = order;
-        m.badNs = 0;
-        m.verdict = 0;
+        m.swr = {};
+        m.watts = {};
         const quint32 blanks = cwSwrBlanks_.load(std::memory_order_relaxed);
         if (blanks != m.blanks) m.blankNs = swrBlankMs_ * qint64(1'000'000);
         m.blanks = blanks;
@@ -6358,32 +6723,23 @@ void HL2Stream::noteCwPair_(double fwdW, double revW, qint64 ns) {
         m.blankNs -= ns;
         return;
     }
-    if (!(fwdW >= swrFwdFloorW_)) {              // a gap: neither good nor bad
-        m.verdict = 0;
-        return;
-    }
-    const double swr = (revW >= swrRevFloorW_) ? swrFromWatts(fwdW, revW) : 1.0;
-    const int verdict = (swr >= cwSwrLimit_.load(std::memory_order_relaxed)) ? 1 : -1;
-    if (verdict != m.verdict) {
-        m.verdict = verdict;
-        m.verdictNs = 0;
-        return;
-    }
-    // Forward and reverse are read at different moments, so at each edge of an
-    // element they can be wrong together, either way.  So a verdict counts only
-    // from when it has held for kCwVerdictNs in the same element.
-    m.verdictNs += ns;
-    const qint64 counts = std::min(ns, m.verdictNs - kCwVerdictNs);
-    if (counts <= 0) return;
-    if (verdict < 0) {
-        m.badNs = 0;
-        return;
-    }
-    m.badNs += counts;
-    if (m.badNs < swrDwellMs_ * qint64(1'000'000)
-        || cwSwrHit_.load(std::memory_order_relaxed) == order) return;
-    cwSwrHitSwr_.store(swr, std::memory_order_relaxed);
-    cwSwrHit_.store(order, std::memory_order_release);   // stays until a new order
+    const bool keyed = fwdW >= swrFwdFloorW_;
+    const qint64 dwellNs = swrDwellMs_ * qint64(1'000'000);
+    const auto answer = [order](std::atomic<double>& what, std::atomic<quint32>& hit, double value) {
+        if (hit.load(std::memory_order_relaxed) == order) return;
+        what.store(value, std::memory_order_relaxed);
+        hit.store(order, std::memory_order_release);     // stays until a new order
+    };
+    const double swr = (keyed && revW >= swrRevFloorW_) ? swrFromWatts(fwdW, revW) : 1.0;
+    if (m.swr.over(!keyed ? 0 : swr >= cwSwrLimit_.load(std::memory_order_relaxed) ? 1 : -1,
+                   ns, dwellNs, /*clearNs=*/0))
+        answer(cwSwrHitSwr_, cwSwrHit_, swr);
+    // Power is a level: a slow reading goes through what is allowed at both ends of every
+    // element.  So only a full dwell of it is a carrier back under the cap.
+    // A trim over 1 can put the limit under that floor.
+    const bool tooMuch = fwdW > cwWattsLimit_.load(std::memory_order_relaxed);
+    if (m.watts.over(tooMuch ? 1 : keyed ? -1 : 0, ns, dwellNs, /*clearNs=*/dwellNs))
+        answer(cwWattsHitW_, cwWattsHit_, fwdW);
 }
 
 void HL2Stream::resetEp6Cw_() {
@@ -6446,9 +6802,14 @@ void HL2Stream::watchCwKeying_() {
     if (trusted && !cwTrustSeen_) cwQuietMs_ = 0;   // it may have been a key until then
     cwTrustSeen_ = trusted;
     // A key that is blocked isn't sending, or the time limit would run on it.
-    const bool line = trusted && lineHigh && keyBlock_ == KeyBlock::None;
+    // Where the line can't tell, the key tip still can.
+    const bool line = (trusted ? lineHigh : ep6JackKeys_.load(std::memory_order_relaxed))
+        && keyBlock_ == KeyBlock::None && !cwFilterHeld_ && !filterMoving_;
     const bool down = trusted && keyHigh;
     if (down) cwLineMs_ = now;
+    if (requestedMox_ && moxActive_
+        && (ep6JackKeys_.load(std::memory_order_relaxed) || (down && !lineKeysMox_())))
+        keyUnderMoxMs_ = now;
     const bool text = cwxKeyDown_.load(std::memory_order_relaxed);
     const bool busy = cwKeyerBusy();             // queued messages are one sending
     if (cwHostOffMs_ >= 0) {                     // MOX's last reading isn't a key
@@ -6460,8 +6821,9 @@ void HL2Stream::watchCwKeying_() {
     switch (cwWatch_) {
     case CwWatch::Idle:
         if (hostKeyed_()) break;                 // armed by moxActiveChanged
-        // Outside CW the line can be a foot switch.
-        if (rf || text || busy || (cwMode && line)) beginCwOver_();
+        // Outside CW the line can be a foot switch.  Where that keys MOX it isn't seen
+        // here; otherwise nothing tells it from a key.
+        if (rf || text || busy || line) beginCwOver_();
         else if (!cwMode && measured) cwWatchTimer_.stop();
         break;
     case CwWatch::Over:
@@ -6469,7 +6831,7 @@ void HL2Stream::watchCwKeying_() {
         // The line stays high through the radio's CW hang, so alone it only says
         // that the key was down no longer ago than that.  Counted in full, a long
         // hang would make one over of calls with listening in between.
-        else if (cwMode && line) cwQuietMs_ = std::min(cwQuietMs_ + quietMs, cwHangDelayMs_);
+        else if (line) cwQuietMs_ = std::min(cwQuietMs_ + quietMs, cwHangDelayMs_);
         else if ((cwQuietMs_ += quietMs) >= kCwQuietMs) endCwOver_();
         break;
     case CwWatch::Stopped:
@@ -6484,6 +6846,12 @@ void HL2Stream::watchCwKeying_() {
     const bool due = cwSwrDue_();
     if (due != bool(order & 1u)) {
         restartCwSwr_();
+    } else if (due && (cwSwrLimitNow_() != cwSwrLimit_.load(std::memory_order_relaxed)
+                       || cwWattsLimitNow_() != cwWattsLimit_.load(std::memory_order_relaxed))) {
+        restartCwSwr_(false);
+    } else if (due && cwWattsHit_.load(std::memory_order_acquire) == order) {
+        foldWattsProtect(applyPwrTrim(cwWattsHitW_.load(std::memory_order_relaxed)),
+                         maxOutputW_.load(std::memory_order_relaxed));
     } else if (due && cwSwrHit_.load(std::memory_order_acquire) == order) {
         const double swr = cwSwrHitSwr_.load(std::memory_order_relaxed);
         if (swrProtectAction_ == 1) foldSwrProtect(swr);   // both give a new order
@@ -6493,22 +6861,37 @@ void HL2Stream::watchCwKeying_() {
 
 bool HL2Stream::cwSwrDue_() const {
     // Tune is one long carrier, and evalSwrProtect knows its opt-out.
-    if (!swrProtectEnabled_ || tuneEnabled_.load(std::memory_order_relaxed)) return false;
+    if (tuneEnabled_.load(std::memory_order_relaxed)) return false;
+    if (!swrProtectEnabled_ && !capActive_()) return false;
     // Under MOX in CW too: the key's elements are as short there, also after a
-    // stop, since MOX gets the PA back.
-    const int tm = txMode_.load(std::memory_order_relaxed);
+    // stop, since MOX gets the PA back.  And in the other modes once a key closes
+    // under it, for as long as an over of that key would go on.
+    const bool keyed = keyUnderMoxMs_ >= 0 && cwClock_.elapsed() - keyUnderMoxMs_ < kCwQuietMs;
     return cwWatch_ == CwWatch::Over
-        || ((tm == 3 || tm == 4) && requestedMox_ && moxActive_);
+        || ((cwModeSet_() || keyed) && requestedMox_ && moxActive_);
+}
+
+double HL2Stream::cwSwrLimitNow_() const {
+    return swrProtectEnabled_ ? swrProtectLimit_ : std::numeric_limits<double>::infinity();
+}
+
+// As evalSwrProtect has it for MOX, but there the reading is calibrated.
+double HL2Stream::cwWattsLimitNow_() const {
+    const double trim = applyPwrTrim(1.0);
+    if (!capActive_() || !(trim > 0.0)) return std::numeric_limits<double>::infinity();
+    return std::max(maxOutputW_.load(std::memory_order_relaxed) * kWattsCapMargin, swrFwdFloorW_) / trim;
 }
 
 void HL2Stream::restartCwSwr_(bool blank) {
     if (blank) cwSwrBlanks_.fetch_add(1, std::memory_order_relaxed);
-    cwSwrLimit_.store(swrProtectLimit_, std::memory_order_relaxed);
+    cwSwrLimit_.store(cwSwrLimitNow_(), std::memory_order_relaxed);
+    cwWattsLimit_.store(cwWattsLimitNow_(), std::memory_order_relaxed);
     const quint32 next = (cwSwrOrder_.load(std::memory_order_relaxed) | 1u) + 1u;
     cwSwrOrder_.store(next | (cwSwrDue_() ? 1u : 0u), std::memory_order_release);
 }
 
 void HL2Stream::beginCwOver_() {
+    endXvtrStopped_();
     cwWatch_ = CwWatch::Over;
     cwQuietMs_ = 0;
     restartCwSwr_();
@@ -6570,8 +6953,7 @@ bool HL2Stream::liftCwStop_(bool forText) {
     if (cwWatch_ != CwWatch::Stopped) return true;
     // A line that reads down is a held key, also when it is only stuck: from
     // here they look the same.  Text waits as long without a line to go by: what
-    // comes that soon was on its way when the stop came, and the keyer, still
-    // letting go, could drop half of it.
+    // comes that soon was on its way when the stop came.
     const bool trusted = cwLineTrusted_.load(std::memory_order_relaxed);
     if ((trusted || forText) && cwQuietMs_ < kCwKeyUpMs) {
         if (trusted) tellCwKeyDown_();
@@ -6639,7 +7021,7 @@ void HL2Stream::setCwTerminal(bool on) {
 }
 
 void HL2Stream::cwQueueMessage(const QString& prefix, const QString& call,
-                               const QString& suffix) {
+                               const QString& suffix, const void* owner) {
     if (!keyDownAllowed(lyra::engine::txrules::Source::CwKeyer)) return;
     const int tm = txMode_.load(std::memory_order_relaxed);
     if (!(tm == 3 || tm == 4)) return;
@@ -6648,7 +7030,7 @@ void HL2Stream::cwQueueMessage(const QString& prefix, const QString& call,
     ensureCwKeyer();
     cwKeyer_->queueMessage(prefix.toStdString(), call.toStdString(),
                            suffix.toStdString(),
-                           cwKeyerSpeedWpm_, cwKeyerWeight_);
+                           cwKeyerSpeedWpm_, cwKeyerWeight_, owner);
 }
 
 void HL2Stream::cwCorrectCallsign(const QString& call) {
@@ -6864,6 +7246,12 @@ void HL2Stream::setTxMode(int wdspMode) {
     const int clamped = std::clamp(wdspMode, 0, 13);
     if (txMode_.exchange(clamped, std::memory_order_relaxed) != clamped)
         liftCwStop_();
+    // The operator left CW, and with it what CW was refused for.  The hold stays, and a
+    // key in the KEY jack brings the text back.
+    if (!(clamped == 3 || clamped == 4) && lyra::engine::txrules::isCwFilter(keyRefused_)) {
+        keyRefused_ = lyra::engine::txrules::Refusal::None;
+        tellRefused_();
+    }
     // #105 CW-2 — arm/disarm the firmware CW keyer on the mode edge (Thetis
     // EnableCWKeyer): cw_enable on in CWL/CWU, off otherwise.  Must follow
     // the txMode_ store above (applyCwKeyerEnable reads it).
@@ -7204,7 +7592,6 @@ void HL2Stream::evalSwrProtect() {
     // (walk-from-below); folding here halved operator drive, lit PROT, and
     // on P2 a drive-refresh while keyed could latch a TX fault. Skip fold
     // while TUN is armed so the first pass on an un-learned band can learn.
-    constexpr double kWattsCapMargin = 1.30;
     const double capW = maxOutputW_.load(std::memory_order_relaxed);
     const bool tunLearn = tuneEnabled_.load(std::memory_order_relaxed);
     if (!tunLearn && capActive_() && fwdCal >= swrFwdFloorW_
@@ -7255,25 +7642,16 @@ void HL2Stream::evalSwrProtect() {
 void HL2Stream::foldSwrProtect(double swr) {
     // Fold action — monotone x0.5 drive step-down toward the floor; stay
     // keyed and keep evaluating, giving each reduced level a fresh dwell
-    // window.  If we're already at the floor and STILL over limit, escalate
+    // window.  What is halved is the drive in use, which can be well under the
+    // slider.  If we're already at the floor and STILL over limit, escalate
     // to a hard Cut (a fold that can't bring SWR down isn't protecting).
     // No auto-recovery: the drive stays reduced until the next key-down
     // restores it (armSwrProtect()).
     swrOverTicks_ = 0;                       // fresh dwell before next step
     restartCwSwr_(false);                    // both checks: one fault, one step
-    if (!swrFolded_) {                       // capture operator's set point once
-        swrFolded_ = true;
-        swrFoldPreDrive_ = txDriveLevel_.load(std::memory_order_relaxed);
-    }
     const int floorLevel =
         std::clamp((255 * foldMinDrivePct_) / 100, 1, 255);
-    // What to halve: the setpoint, or Tune's own drive as it is held now.
-    const int setpoint = txDriveLevel_.load(std::memory_order_relaxed);
-    const int tuneRaw = tuneDriveOverrideRaw_.load(std::memory_order_relaxed);
-    const bool ownTune = tuneRaw >= 0 && tuneEnabled_.load(std::memory_order_relaxed);
-    const int cur = ownTune
-        ? std::min({tuneRaw, maxDriveRaw(), tuneFoldRaw_, wattsDriveCeilingRaw_()})
-        : setpoint;
+    const int cur = driveInUseRaw();
     if (cur <= floorLevel) {
         // At the fold floor and still over → escalate to Cut.
         safetyLog(QStringLiteral(
@@ -7284,11 +7662,7 @@ void HL2Stream::foldSwrProtect(double swr) {
         return;
     }
     const int next = std::max(floorLevel, cur / 2);
-    // The setpoint comes down with Tune's own drive, so that Tune going off
-    // with MOX on doesn't raise the power; and Tune's drive with the setpoint,
-    // so that switching to it doesn't either.
-    applyDriveLevelNoPersist(std::min(setpoint, next));
-    setTuneFold_(next);
+    foldDriveTo_(next);
     const int pct = static_cast<int>(std::lround(next * 100.0 / 255.0));
     // Compact latched reason (the triggering ratio) — kept short so the
     // TxPanel PROT lamp can't overflow its neighbour; the fold level is
@@ -7307,19 +7681,15 @@ void HL2Stream::foldSwrProtect(double swr) {
 
 void HL2Stream::foldWattsProtect(double fwdW, double capW) {
     // Stage 3b-2 — REACTIVE watts cap fold.  Same monotone ×0.5 step-down
-    // as the SWR fold, sharing swrFolded_/swrFoldPreDrive_ so the operator's
-    // set point is captured once and restored on the next key-down.  At the
-    // fold floor and STILL over the cap → escalate to a hard Cut (a fold
-    // that can't get under the cap isn't protecting the amp).  Reuses the
+    // of the drive in use as the SWR fold, and restored on the next key-down
+    // like it.  At the fold floor and STILL over the cap → escalate to a hard
+    // Cut (a fold that can't get under the cap isn't protecting the amp).  Reuses the
     // same PROT lamp; the reason text ("PWR x W") says it was the watts cap.
     wattsOverTicks_ = 0;
-    if (!swrFolded_) {
-        swrFolded_ = true;
-        swrFoldPreDrive_ = txDriveLevel_.load(std::memory_order_relaxed);
-    }
+    restartCwSwr_(false);                    // both checks: one fault, one step
     const int floorLevel =
         std::clamp((255 * foldMinDrivePct_) / 100, 1, 255);
-    const int cur = txDriveLevel_.load(std::memory_order_relaxed);
+    const int cur = driveInUseRaw();
     if (cur <= floorLevel) {
         safetyLog(QStringLiteral(
             "TX watts cap: fold floor (%1 %) reached, still %2 W > %3 W — "
@@ -7339,7 +7709,7 @@ void HL2Stream::foldWattsProtect(double fwdW, double capW) {
         return;
     }
     const int next = std::max(floorLevel, cur / 2);
-    applyDriveLevelNoPersist(next);
+    foldDriveTo_(next);
     const int pct = static_cast<int>(std::lround(next * 100.0 / 255.0));
     swrProtectReason_ = QStringLiteral("PWR %1 W").arg(fwdW, 0, 'f', 1);
     swrProtectTripped_ = true;
@@ -7413,6 +7783,12 @@ void HL2Stream::setFilterBoardEnabled(bool on) {
     if (on == filterBoardEnabled_) {
         return;
     }
+    if (filterChangeRefused(QStringLiteral("filter board switch"), filterPins(),
+                            filterPinsAt_(rx1FreqHz_.load(std::memory_order_relaxed),
+                                          txFreqHz_.load(std::memory_order_relaxed), on))) {
+        emit ocAccessoryChanged();           // the settings page shows what it asked for
+        return;
+    }
     filterBoardEnabled_ = on;
     // #199 — keep OcControl's master gate in sync (this also re-arms its −1
     // change gate on the enable edge, so the next emit — including a
@@ -7430,19 +7806,18 @@ void HL2Stream::setOcAccessory(lyra::oc::OcAccessory mode) {
     const bool restampN2adr = (mode == lyra::oc::OcAccessory::N2adr);
     if (mode == ocAccessory_ && !restampN2adr)
         return;
-    ocAccessory_ = mode;
-    if (mode == lyra::oc::OcAccessory::Off) {
-        setFilterBoardEnabled(false);
-    } else {
-        if (mode == lyra::oc::OcAccessory::N2adr) {
-            // Explicit operator action (accessory combo / "Reload N2ADR"
-            // button): ham rows AND the SWL rows.  The first-run default
-            // in reloadOcFromDisk() stamps ham rows only.
-            seedOcN2adr();
-            seedOcSwlN2adr();
-        }
-        setFilterBoardEnabled(true);
+    if (restampN2adr) {
+        // Explicit operator action (accessory combo / "Reload N2ADR"
+        // button): ham rows AND the SWL rows.  The first-run default
+        // in reloadOcFromDisk() stamps ham rows only.
+        seedOcN2adr();
+        seedOcSwlN2adr();
     }
+    const bool board = mode != lyra::oc::OcAccessory::Off;
+    if (ocChangeRefused_(QStringLiteral("filter accessory change"), board))
+        return;
+    ocAccessory_ = mode;
+    setFilterBoardEnabled(board);
     saveOcSettings();
     updateOcPattern();
     emit ocAccessoryChanged();
@@ -7455,6 +7830,8 @@ void HL2Stream::setOcAccessory(lyra::oc::OcAccessory mode) {
 
 void HL2Stream::stampOcYaesuExample() {
     seedOcYaesuExample();
+    if (ocChangeRefused_(QStringLiteral("filter table load"), /*board=*/true))
+        return;
     ocAccessory_ = lyra::oc::OcAccessory::Custom;
     setFilterBoardEnabled(true);
     saveOcSettings();
@@ -7466,6 +7843,10 @@ void HL2Stream::stampOcYaesuExample() {
 }
 
 void HL2Stream::noteOcGridEdited() {
+    // Off becomes Custom below, and that turns the outputs on.
+    if (ocChangeRefused_(QStringLiteral("filter table edit"),
+                         filterBoardEnabled_ || ocAccessory_ == lyra::oc::OcAccessory::Off))
+        return;
     if (ocAccessory_ == lyra::oc::OcAccessory::N2adr) {
         ocAccessory_ = lyra::oc::OcAccessory::Custom;
         emit ocAccessoryChanged();
@@ -7475,8 +7856,107 @@ void HL2Stream::noteOcGridEdited() {
     applyOcEdit();
 }
 
+lyra::engine::txrules::FilterPins HL2Stream::filterPinsAt_(quint32 rxHz, quint32 txHz, bool board) const {
+    return {ocBitsFor_(rxHz, /*transmitting=*/false, board), ocBitsFor_(txHz, /*transmitting=*/true, board)};
+}
+
+lyra::engine::txrules::FilterPins HL2Stream::filterPins() const {
+    return filterPinsAt_(rx1FreqHz_.load(std::memory_order_relaxed),
+                         txFreqHz_.load(std::memory_order_relaxed), filterBoardEnabled_);
+}
+
+bool HL2Stream::filterChangeRefused(const QString &what, lyra::engine::txrules::FilterPins now,
+                                    lyra::engine::txrules::FilterPins after) {
+    if (!lyra::engine::txrules::filterChangeRefused(transmitting_(), now, after)) return false;
+    // A dial or wheel keeps writing: told once in a burst.
+    const qint64 ms = cwClock_.elapsed();
+    if (what != filterRefused_ || ms - filterRefusedMs_ >= 1200)
+        safetyLog(QStringLiteral("TX: %1 refused while transmitting — it would switch the filters").arg(what));
+    filterRefused_ = what;
+    filterRefusedMs_ = ms;
+    changeRefused_ = true;
+    changeRefusedTimer_.start();
+    // Not syncKeyBlock_(): the caller may have yet to put back what it changed.
+    tellRefused_();
+    return true;
+}
+
+bool HL2Stream::xvtrChangeRefused(const QString &what, lyra::engine::txrules::XvtrTx after) {
+    if (!lyra::engine::txrules::xvtrChangeRefused(transmitting_(), xvtrTx(), after)) return false;
+    safetyLog(QStringLiteral("TX: %1 refused while transmitting — it affects a transverter; un-keying").arg(what));
+    stopForXvtr_(lyra::engine::txrules::Refusal::None);
+    return true;
+}
+
+bool HL2Stream::vfoAMoveRefused_(quint32 hz) {
+    if (!transmitting_()) return false;
+    const bool txMoves = !splitEnabled_.load(std::memory_order_relaxed)
+        || (rptActive_.load(std::memory_order_relaxed)
+            && bandIdFor(rx1FreqHz_.load(std::memory_order_relaxed)) != bandIdFor(hz));
+    return moveRefused_(QStringLiteral("VFO A move"), hz,
+                        txMoves ? withXit_(hz) : txFreqHz_.load(std::memory_order_relaxed),
+                        !txMoves && rptShift_());
+}
+
+bool HL2Stream::vfoBMoveRefused_(const QString &what, quint32 hz) {
+    return splitEnabled_.load(std::memory_order_relaxed)
+        && moveRefused_(what, rx1FreqHz_.load(std::memory_order_relaxed), withXit_(hz), rptShift_());
+}
+
+bool HL2Stream::moveRefused_(const QString &what, quint32 rxHz, quint32 txHz, bool shift) {
+    return xvtrChangeRefused(what, xvtrTxAt_(rxHz, txHz, shift, tuneEnabled_.load(std::memory_order_relaxed)))
+        || filterChangeRefused(what, filterPins(), filterPinsAt_(rxHz, txHz, filterBoardEnabled_));
+}
+
+// The settings page edits the table itself before it says so, and seeding does too.
+bool HL2Stream::ocChangeRefused_(const QString &what, bool board) {
+    const auto asked = oc_.table();
+    const auto after = filterPinsAt_(rx1FreqHz_.load(std::memory_order_relaxed),
+                                     txFreqHz_.load(std::memory_order_relaxed), board);
+    oc_.setTable(ocKept_);
+    if (filterChangeRefused(what, filterPins(), after)) {
+        emit ocAccessoryChanged();           // the settings page shows what it asked for
+        return true;
+    }
+    oc_.setTable(asked);
+    ocKept_ = asked;
+    return false;
+}
+
+void HL2Stream::updateOcPattern() {
+    // No filter switches under power.  What may come while transmitting is refused where
+    // it is asked for; whatever gets here all the same waits, for MOX's own key-up or for
+    // onHwPttPoll.
+    ocPinsDue_ = transmitting_();
+    // The PA is held before the pins move, and given back only when they are there.
+    const int pins = ocBitsFor_(rx1FreqHz_.load(std::memory_order_relaxed), /*transmitting=*/false,
+                                filterBoardEnabled_) & 0x7F;
+    const bool moves = !ocPinsDue_ && pins != ocPattern_;
+    if (moves) filterMoves_();
+    if (ocPinsDue_ || moves || cwFilterDiffers_()) syncKeyBlock_();
+    if (ocPinsDue_) return;
+    updateOcPattern(/*transmitting=*/false);
+    syncKeyBlock_();
+}
+
+quint8 HL2Stream::ocBitsFor_(quint32 rf, bool transmitting, bool board) const {
+    if (!board) return 0;
+    const int xv = xvtrMatchingSlot(static_cast<qint64>(rf));
+    if (xv >= 0) {
+        // DeskHPSDR / piHPSDR: named Xvtr rows own J16. Empty = 0 so an
+        // HF amp on J16 does not see the 10 m IF while a Mini is selected.
+        return oc_.computeXvtr(xv, transmitting, /*tune*/ false,
+                               /*twoTone*/ false, /*pa*/ false);
+    }
+    // bi is an OcControl row: amateur, or a SWL broadcast row
+    // (OcControl::rowForHz precedence), or -1 = all pins off.
+    const int bi = ocBandIndexForRf(rf);
+    return oc_.compute(bi, bi, transmitting, /*tune*/ false,
+                       /*twoTone*/ false, /*pa*/ false);
+}
 
 void HL2Stream::updateOcPattern(bool transmitting) {
+    ocPinsDue_ = false;
     // OC pattern for the current band when the board is enabled, else 0.
     // The FSM passes transmitting=true on keydown (in fsmAdvance, after
     // raising ATT-on-TX) so the TX-side OC bits hit the wire BEFORE the
@@ -7490,25 +7970,10 @@ void HL2Stream::updateOcPattern(bool transmitting) {
     // (seeded with the N2ADR preset), NOT the hard-coded n2adrOcPattern.  The
     // enable gate + the call-site timing are unchanged, so a disabled board
     // still emits 0 and an N2ADR-seeded enabled board is byte-identical.
-    quint8 bits = 0;
-    if (filterBoardEnabled_) {
-        const quint32 rf = transmitting
-            ? txFreqHz_.load(std::memory_order_relaxed)
-            : rx1FreqHz_.load(std::memory_order_relaxed);
-        const int xv = xvtrMatchingSlot(static_cast<qint64>(rf));
-        if (xv >= 0) {
-            // DeskHPSDR / piHPSDR: named Xvtr rows own J16. Empty = 0 so an
-            // HF amp on J16 does not see the 10 m IF while a Mini is selected.
-            bits = oc_.computeXvtr(xv, transmitting, /*tune*/ false,
-                                   /*twoTone*/ false, /*pa*/ false);
-        } else {
-            // bi is an OcControl row: amateur, or a SWL broadcast row
-            // (OcControl::rowForHz precedence), or -1 = all pins off.
-            const int bi = ocBandIndexForRf(rf);
-            bits = oc_.compute(bi, bi, transmitting, /*tune*/ false,
-                               /*twoTone*/ false, /*pa*/ false);
-        }
-    }
+    const quint32 rf = transmitting
+        ? txFreqHz_.load(std::memory_order_relaxed)
+        : rx1FreqHz_.load(std::memory_order_relaxed);
+    const quint8 bits = ocBitsFor_(rf, transmitting, filterBoardEnabled_);
     // P2 note: ocBitsChanged below is forwarded by P2RxBridge to
     // P2Session::setOcOutput (Brick3 byte [1401]).  SWL rows therefore reach
     // a P2 radio only when OC is enabled for that rig bucket — the
@@ -7519,6 +7984,8 @@ void HL2Stream::updateOcPattern(bool transmitting) {
     if (!oc_.takeIfChanged(bits)) {
         return;
     }
+    // Back from MOX on another filter: should split end now, the PA waits for this one.
+    if (!transmitting && cwFilterDiffers_()) filterMoves_();
     setOcOutput(bits);
 }
 
@@ -7580,6 +8047,7 @@ void HL2Stream::reloadOcFromDisk() {
     oc_.setEnabled(filterBoardEnabled_);
     QSettings().setValue(QStringLiteral("hw/filterBoard"), filterBoardEnabled_);
     oc_.resetChangeGate();
+    ocKept_ = oc_.table();
     updateOcPattern();
 }
 
@@ -7646,6 +8114,8 @@ void HL2Stream::applyOcEdit() {
     // setters, then calls this to (a) persist the table to oc/* and (b)
     // re-emit the current-band pattern so an edit to the ACTIVE band takes
     // effect on the wire immediately (the change gate suppresses a no-op).
+    if (ocChangeRefused_(QStringLiteral("filter table edit"), filterBoardEnabled_))
+        return;
     saveOcSettings();
     updateOcPattern();
 }

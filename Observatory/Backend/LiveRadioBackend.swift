@@ -111,7 +111,10 @@ final class LiveRadioBackend: RadioBackend {
                                                 lastSmoothing: lastSmoothing)
         var note: String?
         if tracksRepeater { (calls, note) = Repeater.guarded(calls, state) }
-        facade.trace(calls.isEmpty ? "dropped \(command)" : "\(command) -> \(calls)")
+        // A pointer on the move sends many of these a second.
+        if case .moveHoverListen = command {} else {
+            facade.trace(calls.isEmpty ? "dropped \(command)" : "\(command) -> \(calls)")
+        }
         if !calls.isEmpty { facade.perform(calls) }
         // Picking a shift, or Simplex, answers whatever was said about the last one.
         var answers = false

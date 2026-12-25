@@ -183,6 +183,9 @@ private:
     void broadcastNow(const QString &line);        // unthrottled (edges)
     void syncSensorTimer();
     void dropCwTerminalKey();
+    // A client goes: what it started stops, and nothing that anyone else did.
+    void stopWhatItStarted(lyra::net::WebSocket *ws);
+    void releaseTxFor(lyra::net::WebSocket *ws);
     void pruneDeadClients();                       // drop non-connected sockets
     void recomputeStreaming();                     // enable engine taps iff a client wants them
     // Radio-signal handlers → broadcasts.
@@ -246,6 +249,7 @@ private:
     bool                   sensorsEnabled_ = false;
     bool                   txSensorsEnabled_ = false;
     bool                   cwTerminal_ = false;
+    QPointer<lyra::net::WebSocket> cwTerminalOwner_;   // who switched it on
     double                 txSensorPeakW_ = 0.0;
     QString                bindError_;   // last listen() failure reason ("" = ok)
 
@@ -309,6 +313,12 @@ private:
     // so every deref below is crash-safe against a dropped owner (CODEX-P0
     // dangling-deref / onChronoTick 0xC0000005 fix, 2026-06-15).
     QPointer<lyra::net::WebSocket>   txAudioOwner_;
+    // The client that keyed what is keyed, and the one that put Tune on.  Null when it
+    // was anyone else, and when the operator or the foot switch keys on top of it.
+    QPointer<lyra::net::WebSocket>   keyOwner_, tuneOwner_;
+    // The client whose command is running, and whether MOX was asked for before it.
+    lyra::net::WebSocket            *commandOf_ = nullptr;
+    bool                             commandJoins_ = false;
     // TX_CHRONO outbound pump (TCI v2 §3.4) — fires when txAudioOwner_
     // is set AND wire MOX is active.  Implements the reference's
     // dynamic-pull formula (cmaster.cs:1289-1359) — at each tick,

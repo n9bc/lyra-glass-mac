@@ -139,6 +139,15 @@ struct ReceiverDisplayStack: View {
             .accessibilityLabel("\(receiverID == .sub ? "Sub" : "Main") spectrum tuning surface")
     }
 
+    /// The pointer's frequency, or what plays under it.
+    @ViewBuilder private func cursorLabel(_ cursor: CursorReadoutModel, axis: FrequencyAxis, height: CGFloat) -> some View {
+        if display.hoverRun != 0, display.hoverRun == cursor.listeningRun, let hover = gestures.hover {
+            HoverListenSign(model: cursor, accent: hover.accent, width: axis.width, height: height)
+        } else if display.cursorReadout {
+            CursorReadoutLabel(model: cursor, axis: axis, height: height)
+        }
+    }
+
     private func spectrum(axis: FrequencyAxis, width w: CGFloat) -> some View {
         HStack(spacing: 0) {
             // dB labels come from NeonSpectrumView itself; keep the gutter so rows stay aligned.
@@ -158,9 +167,7 @@ struct ReceiverDisplayStack: View {
                                         bandPlanTrailingInset: sampleSpectrum ? DisplayAreaView.sampleMarkerWidth + 4 : 0,
                                         height: spectrumHeight, maxLabels: display.spotMaxLabels,
                                         send: gestures.send)
-                if display.cursorReadout {
-                    CursorReadoutLabel(model: spectrumCursor, axis: axis, height: spectrumHeight)
-                }
+                cursorLabel(spectrumCursor, axis: axis, height: spectrumHeight)
                 if let warning = display.txBandWarning {
                     TxBandWarningBanner(warning: warning)
                         .padding(.top, 10)
@@ -197,9 +204,7 @@ struct ReceiverDisplayStack: View {
                 Rectangle().fill(LyraDS.Palette.yellow.opacity(0.7))
                     .frame(width: 1).offset(x: axis.x(for: display.mainCarrierHz))
                 gestureSurface(.waterfall)
-                if display.cursorReadout {
-                    CursorReadoutLabel(model: waterfallCursor, axis: axis, height: waterfallHeight)
-                }
+                cursorLabel(waterfallCursor, axis: axis, height: waterfallHeight)
             }
             .overlay(alignment: .topLeading) {
                 if let label, spectrumHeight <= 0 { tag(label) }

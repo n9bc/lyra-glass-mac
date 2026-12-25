@@ -198,6 +198,8 @@ typedef void (^LyraEngineAlertCallback)(NSString *kind, NSString *title,
 @property (nonatomic) uint32_t noiseFloorRGB;
 // Prefs.cursorReadout: the frequency label that follows the pointer over the display.
 @property (nonatomic) BOOL cursorReadout;
+// WdspEngine::hoverHeard: the run that sounds, 0 for none.
+@property (nonatomic) uint32_t hoverRun;
 // Prefs.peakShowAudioHz / peakShowDb / peakColor: label the strongest peaks in
 // the passband with their audio frequency and dB, in peakRGB (0xRRGGBB).
 @property (nonatomic) BOOL peakShowAudioHz;
@@ -756,6 +758,13 @@ typedef void (^LyraEngineAlertCallback)(NSString *kind, NSString *title,
 - (void)toggleRecording;
 // Prefs::setZeroBeatMarkers plus WdspEngine::setZeroBeatEnabled.
 - (void)setZeroBeatOn:(BOOL)on;
+// Hover to listen (WdspEngine): offsets are from the receiver's carrier.  The
+// engine refuses a start on transmit or mute, and ends it by itself.  A stop ends
+// only the run it names.
+- (void)setHoverListenOn:(BOOL)on;
+- (void)startHoverListenRx2:(BOOL)rx2 offsetHz:(double)hz run:(uint32_t)run;
+- (void)moveHoverListenToOffsetHz:(double)hz;
+- (void)stopHoverListenRun:(uint32_t)run;
 // Transmit through TxController (src/engine), the one keying path.  press is
 // "MOX", "TUN", "2-Tone" or "VOX"; while console TX is off a key-down is only
 // logged, and a release always goes through.

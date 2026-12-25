@@ -17,6 +17,9 @@ struct SpectrumGestureInputs {
     /// availability of `ConsoleControl.notches`.
     var notches: [NotchInfo] = []
     var notchStatus: CapabilityStatus = .available
+    /// Hover to listen; nil while it is off or there is nothing live to hear. Always nil in Lyra
+    /// Mac Edition.
+    var hover: HoverListenInputs?
 
     var isEnabled: Bool { status == .available || status == .mocked }
 
@@ -51,6 +54,33 @@ struct SpectrumGestureInputs {
         guard surface == .spectrum else { return tuning }
         if case .unavailable(let reason) = notchAvailability(on: stack) { return tuning + "\n" + reason }
         return tuning + "\n" + Self.notchHelp
+    }
+}
+
+/// Hover to listen, for a surface where it is on.
+struct HoverListenInputs {
+    /// What the app lights a switch with.
+    var accent: Color
+}
+
+/// What hover to listen asks of the Mac: the time, a timer and the pointer. Tests bring their own.
+struct HoverSurroundings {
+    var now: @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// Does the work once, that many seconds from now; calling the result drops it.
+    var after: @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> @MainActor () -> Void = { seconds, work in
+        let timer = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(max(seconds, 0)))
+            if !Task.isCancelled { work() }
+        }
+        return { timer.cancel() }
+    }
+    /// The pointer in a view's coordinates; nil while the app or the view's window is not the one in
+    /// use, or another window lies over it there.
+    var pointer: @MainActor (NSView) -> CGPoint? = { view in
+        guard let window = view.window, window.isVisible, window.isKeyWindow, NSApplication.shared.isActive,
+              NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0) == window.windowNumber
+        else { return nil }
+        return view.convert(window.mouseLocationOutsideOfEventStream, from: nil)
     }
 }
 
@@ -104,6 +134,7 @@ struct SpectrumInteractionView: NSViewRepresentable {
         view.surface = surface
         view.shownDbRange = (shownDbFloor, shownDbCeiling)
         view.cursor = cursor
+        view.displayChanged()
         view.toolTip = inputs.help(for: stack, surface: surface)
     }
 
@@ -114,6 +145,7 @@ struct SpectrumInteractionView: NSViewRepresentable {
         var surface: SpectrumSurface = .spectrum
         var shownDbRange = (floor: -130.0, ceiling: -20.0)
         var cursor: CursorReadoutModel?
+        var surroundings = HoverSurroundings()
 
         private var dbDrag: SpectrumDbDrag?
         private var edgeDrag: SpectrumEdgeDrag?
@@ -124,6 +156,17 @@ struct SpectrumInteractionView: NSViewRepresentable {
         /// Bumped by every notch-width scroll, so only the latest trailing flush acts.
         private var notchWidthGeneration = 0
         private var zoom = SpectrumZoomAccumulator()
+        private var hover = HoverListenModel()
+        /// The last run given out: no two panes share one.
+        private static var hoverRuns: UInt32 = 0
+        /// How often a listen looks whether the pointer is really there still.
+        private static let hoverLook: TimeInterval = 0.5
+        private var hoverLookAt: TimeInterval = 0
+        /// Drops the one timer; nil while nothing plays or is about to.
+        private var hoverTimer: (@MainActor () -> Void)?
+        /// The axis and the receiver the pointer rests over: a change of either is another signal.
+        private var hoverAxis: [Int64] = []
+        private var focusObserver: (any NSObjectProtocol)?
         private var optionClick = false
         private var scrollAccumulator = 0.0
 
@@ -277,11 +320,101 @@ struct SpectrumInteractionView: NSViewRepresentable {
             case .notch, .tune: NSCursor.arrow.set()
             }
             showReadout(at: p, target: target)
+            let now = event.timestamp
+            hoverStep(hover.pointer(at: p, hz: hoverHz(at: p, target: target), now: now), now: now)
         }
 
         override func mouseExited(with event: NSEvent) {
             NSCursor.arrow.set()
             cursor?.update(nil)
+            hoverStep(hover.leave(), now: event.timestamp)
+        }
+
+        // MARK: Hover to listen
+
+        /// What a click at `p` would tune to, when that is a signal to listen to.
+        private func hoverHz(at p: CGPoint, target: SpectrumHitTarget) -> Int64? {
+            guard target == .tune, bounds.contains(p), let (display, inputs) = live, inputs.hover != nil,
+                  !display.txAxis, !display.txKeyed, display.spanHighHz > display.spanLowHz, onTop(p) else { return nil }
+            let hz = SpectrumGestureModel.hz(atX: p.x, width: bounds.width,
+                                             centreHz: (display.spanLowHz + display.spanHighHz) / 2,
+                                             spanHz: display.spanHighHz - display.spanLowHz)
+            return SpectrumGestureModel.snapCarrier(hz, stepHz: display.wheelStepHz, round100: display.exactTuning)
+        }
+
+        /// Whether a click at `p` would land here: a card may lie over this one.
+        private func onTop(_ p: CGPoint) -> Bool {
+            guard let content = window?.contentView, let frame = content.superview else { return true }
+            return content.hitTest(frame.convert(p, from: self)) === self
+        }
+
+        private func hoverStep(_ step: HoverListenModel.Step?, now: TimeInterval) {
+            if let send = inputs?.send {
+                switch step {
+                case .start(let hz)?:
+                    Self.hoverRuns += 1
+                    hover.run = Self.hoverRuns
+                    send(.startHoverListen(stack, hz: hz, run: hover.run))
+                case .move(let hz)?: send(.moveHoverListen(stack, hz: hz))
+                case .stop(let run)?: send(.stopHoverListen(run: run))
+                case nil: break
+                }
+            }
+            cursor?.listening(hover.isPlaying ? hover.hz : nil, run: hover.run)
+            if hoverTimer == nil { hoverLookAt = now + Self.hoverLook }
+            hoverTimer?()
+            hoverTimer = nil
+            guard hover.isWanted else { return }
+            let next = min(hover.deadline ?? hoverLookAt, hoverLookAt)
+            // It holds on to the view, so that one let go while it plays still ends it.
+            hoverTimer = surroundings.after(next - now) { self.hoverTick(due: next) }
+        }
+
+        /// AppKit may never say that the pointer left, as when the tracking area is replaced under it or
+        /// the pane is hidden, and the receiver would stay low.
+        private func hoverTick(due: TimeInterval) {
+            let now = max(surroundings.now(), due)
+            // Only when it is time, and before a start: a pointer on the move brings many ticks a second.
+            if now >= hoverLookAt || !hover.isPlaying {
+                hoverLookAt = now + Self.hoverLook
+                if hover.isWanted, !pointerIsHere() {
+                    cursor?.update(nil)
+                    return hoverStep(hover.leave(), now: now)
+                }
+            }
+            hoverStep(hover.tick(now: now), now: now)
+        }
+
+        private func pointerIsHere() -> Bool {
+            guard let p = surroundings.pointer(self) else { return false }
+            return bounds.contains(p) && onTop(p)
+        }
+
+        private func cancelHover() { hoverStep(hover.cancel(), now: surroundings.now()) }
+
+        /// The console has a new display or new inputs. Called while SwiftUI updates its views, when
+        /// the radio's state must not change, so what ends here is sent a moment later.
+        func displayChanged() {
+            let d = display
+            let axis = d.map { [$0.spanLowHz, $0.spanHighHz, $0.mainCarrierHz, $0.mainPassband.lowerBound, $0.mainPassband.upperBound] } ?? []
+            let gone = live?.1.hover == nil || d?.txAxis != false || d?.txKeyed != false
+            let ended = hover.engine(heard: d?.hoverRun ?? 0)
+            let step = gone || axis != hoverAxis ? ended ?? hover.cancel() : ended
+            hoverAxis = axis
+            guard step != nil || cursor?.listeningHz != nil, !hover.isPlaying else { return }
+            // It holds on to the view, or a stop could be lost with it.
+            DispatchQueue.main.async { self.hoverStep(step, now: self.surroundings.now()) }
+        }
+
+        override func viewWillMove(toWindow new: NSWindow?) {
+            super.viewWillMove(toWindow: new)
+            cancelHover()
+            if let focusObserver { NotificationCenter.default.removeObserver(focusObserver) }
+            focusObserver = new.map {
+                NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: $0, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.cancelHover() }
+                }
+            }
         }
 
         /// Shows the cursor readout at `p`, as the Qt panadapter did: not over the dB scale
@@ -304,6 +437,7 @@ struct SpectrumInteractionView: NSViewRepresentable {
         private var optionDownAt = CGPoint.zero
 
         override func mouseDown(with event: NSEvent) {
+            cancelHover()
             // Hidden while a button is held: a drag tunes or pans, and the label would chase it.
             cursor?.update(nil)
             // A drag that starts on a notch moves it (Control-click is a right click).
@@ -355,6 +489,7 @@ struct SpectrumInteractionView: NSViewRepresentable {
         }
 
         override func rightMouseDown(with event: NSEvent) {
+            cancelHover()
             cursor?.update(nil)
             if !beginNotchGesture(event, button: .right) { super.rightMouseDown(with: event) }
         }
@@ -366,6 +501,11 @@ struct SpectrumInteractionView: NSViewRepresentable {
         override func rightMouseUp(with event: NSEvent) {
             defer { restoreReadout(event) }
             if notchGesture != nil { endNotchGesture(event) } else { super.rightMouseUp(with: event) }
+        }
+
+        override func otherMouseDown(with event: NSEvent) {
+            cancelHover()
+            super.otherMouseDown(with: event)
         }
 
         override func otherMouseUp(with event: NSEvent) {
@@ -395,6 +535,7 @@ struct SpectrumInteractionView: NSViewRepresentable {
         }
 
         override func scrollWheel(with event: NSEvent) {
+            cancelHover()
             guard let (ctx, inputs) = context(), let display else { return super.scrollWheel(with: event) }
             // Trackpad momentum would keep tuning after the fingers lift; its end (like the
             // fingers' own end) sends any notch width still held.
@@ -429,6 +570,7 @@ struct SpectrumInteractionView: NSViewRepresentable {
         }
 
         override func magnify(with event: NSEvent) {
+            cancelHover()
             guard let (_, inputs) = context(), let display else { return super.magnify(with: event) }
             inputs.send(.setZoom(zoom.next(snapshotZoom: display.zoom,
                                            factor: max(0.1, 1 + Double(event.magnification)),

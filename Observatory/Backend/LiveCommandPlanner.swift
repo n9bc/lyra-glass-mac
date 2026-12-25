@@ -247,6 +247,12 @@ enum LiveCommandPlanner {
         case .launchApp(let name): return e.controls.appNames.contains(name) ? [.launchApp(name)] : []
         case .toggleRecording: return e.controls.recorderAvailable ? [.toggleRecording] : []
         case .setZeroBeat(let on): return [.setZeroBeat(on)]
+        case .setHoverListen(let on): return [.setHoverListen(on)]
+        case .startHoverListen(let id, let hz, let run):
+            return heardCarrier(id, r).map { [.startHoverListen(rx2: id == .sub, offsetHz: Double(hz - $0), run: run)] } ?? []
+        case .moveHoverListen(let id, let hz):
+            return heardCarrier(id, r).map { [.moveHoverListen(offsetHz: Double(hz - $0))] } ?? []
+        case .stopHoverListen(let run): return [.stopHoverListen(run: run)]
         }
     }
 
@@ -352,6 +358,12 @@ enum LiveCommandPlanner {
             if r.subEnabled { return Int64(r.rx2Hz) + Int64(r.markerOffsetHzRx2) }
             return nil
         }
+    }
+
+    /// The carrier a receiver hears now. Under split `currentCarrier(.sub)` is the transmit one.
+    private nonisolated static func heardCarrier(_ id: ReceiverID, _ r: EngineState.Radio) -> Int64? {
+        if id == .main { return currentCarrier(.main, r) }
+        return r.subEnabled ? Int64(r.rx2Hz) + Int64(r.markerOffsetHzRx2) : nil
     }
 
     private nonisolated static func panTuneRx(_ r: EngineState.Radio) -> ReceiverID {

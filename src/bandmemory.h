@@ -19,6 +19,9 @@
 
 #include <QObject>
 #include <QString>
+#include <QTimer>
+
+#include <optional>
 
 namespace lyra::ipc { class HL2Stream; }
 
@@ -71,6 +74,8 @@ private:
     void saveRx2Mode();            // live-save SUB mode on the current RX2 band
     void saveRx2Scale();           // live-save SUB dB range on the current RX2 band
     void applyBand(const QString &band);
+    void applyDueDrive();          // dueDrive_ and dueTune_, once they may be
+    bool txMoved() const;          // what transmits has changed bands since they wait
     void applyRx2Scale(const QString &band);
     static QString defaultModeFor(const QString &band);   // band-table default mode
     int  stackIndex(const QString &band, bool rx2) const;
@@ -86,6 +91,15 @@ private:
     int                   stackGeneration_ = 0;
     bool                  applying_ = false; // guard: don't re-save during restore
     bool                  applyingRx2_ = false;
+    // The band's saved drive, and Tune's, until they may be applied.  A band change must
+    // not change the power of a carrier that is up.  In split, where VFO B goes on
+    // transmitting on its band, not that of the over either, nor of a key-down that comes
+    // before they are applied.  But a carrier on another band than before has them.  What
+    // the operator sets meanwhile counts instead, also when it is the same as before; from
+    // TCI only a different value does (tci_server.cpp).
+    std::optional<int>    dueDrive_, dueTune_;
+    std::optional<QString> dueTxBand_;     // VFO B's band when they began to wait; none: it was no split
+    QTimer                dueTimer_;
 };
 
 } // namespace lyra::ui

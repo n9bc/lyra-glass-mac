@@ -360,6 +360,28 @@ final class TopBarExtrasWiringTests: XCTestCase {
         XCTAssertEqual(plan(.toggleRecording), [])
     }
 
+    /// The pointer's frequency goes to the engine as a distance from the carrier the receiver
+    /// hears, RIT and the CW marker counted; the dial has no part in it.
+    func testHoverToListenCountsFromTheCarrier() {
+        XCTAssertEqual(plan(.setHoverListen(true)), [.setHoverListen(true)])
+        XCTAssertEqual(plan(.stopHoverListen(run: 7)), [.stopHoverListen(run: 7)])
+        var e = engine
+        e.radio.rx1Hz = 7_030_000; e.radio.rx2Hz = 7_040_000; e.radio.markerOffsetHz = 600; e.radio.markerOffsetHzRx2 = -600
+        XCTAssertEqual(plan(.startHoverListen(.main, hz: 7_032_600, run: 7), e), [.startHoverListen(rx2: false, offsetHz: 2000, run: 7)])
+        XCTAssertEqual(plan(.moveHoverListen(.main, hz: 7_029_600), e), [.moveHoverListen(offsetHz: -1000)])
+        e.radio.ritEnabled = true; e.radio.ritHz = 100
+        XCTAssertEqual(plan(.startHoverListen(.main, hz: 7_032_600, run: 7), e), [.startHoverListen(rx2: false, offsetHz: 1900, run: 7)])
+        XCTAssertEqual(plan(.startHoverListen(.sub, hz: 7_039_900, run: 7), e), [])
+        e.radio.subEnabled = true
+        XCTAssertEqual(plan(.startHoverListen(.sub, hz: 7_039_900, run: 7), e), [.startHoverListen(rx2: true, offsetHz: 500, run: 7)])
+        // Under split the second receiver still hears its own dial, not the transmit one.
+        e.radio.splitEnabled = true; e.radio.vfoBHz = 7_100_000
+        XCTAssertEqual(plan(.startHoverListen(.sub, hz: 7_039_900, run: 7), e), [.startHoverListen(rx2: true, offsetHz: 500, run: 7)])
+        // And back: whose it is that sounds.
+        e.display.hoverRun = 7
+        XCTAssertEqual(LiveSnapshotMapper.snapshot(from: e, phase: .streaming, vfoLocked: false, now: .now, timeZone: .gmt).display.hoverRun, 7)
+    }
+
     func testZeroBeatPlansAndMapsTheNeedle() {
         XCTAssertEqual(plan(.setZeroBeat(true)), [.setZeroBeat(true)])
         var c = EngineState.Controls()
