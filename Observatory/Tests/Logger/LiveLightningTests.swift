@@ -29,6 +29,13 @@ import Testing
         #expect(LightningFile.flashes(in: Self.file(lat: [], lon: [])) == [])
     }
 
+    @Test func everyByteOfAValueCounts() {
+        // Four different bytes each, so that no two can change places unseen.
+        let lat = Float(bitPattern: 0x4227_8233), lon = Float(bitPattern: 0xC2AF_41F6)
+        let p = LightningFile.flashes(in: Self.file(lat: [lat], lon: [lon]))
+        #expect(p?.map(\.latitude) == [Double(lat)] && p?.map(\.longitude) == [Double(lon)])
+    }
+
     @Test func aDamagedFileIsRefusedAndNeverCrashes() {
         let good = Self.file(lat: [10.5, 20], lon: [-60.25, -70])
         #expect(LightningFile.flashes(in: Data("<html>busy</html>".utf8)) == nil && LightningFile.flashes(in: Data()) == nil)
