@@ -1020,7 +1020,31 @@ public:
     int  copySpectrumRx2(float *dst, int maxN);
     void feedIqRx2(const double *iq, int nframes);
 
+    // Hover to listen (wdsp_engine_hover.cpp): one more receive channel plays what is
+    // offsetHz from a receiver's carrier, in that receiver's mode, filter and AGC, while
+    // the receivers drop to a low level.  Off = no channel.  Only a start begins it: a
+    // move after the engine has ended it does nothing.  Never on transmit or over mute.
+    void setHoverListenEnabled(bool on);
+    // Each start is given a run of its own, not 0: one pane's late stop cannot end what
+    // another has begun, and neither takes the other's sound for its own.
+    bool startHoverListen(bool sub, double offsetHz, unsigned run);   // false: not now
+    void moveHoverListen(double offsetHz);
+    void stopHoverListen();                             // any thread
+    void endHoverListen(unsigned run);                  // only that run; main thread
+    bool hoverListening() const { return hoverPlaying_.load(std::memory_order_acquire); }
+    // It sounds: WDSP holds the first quarter second back, and the receivers drop only then.
+    // Which run, 0 for none.
+    unsigned hoverHeard() const
+    {
+        const unsigned run = hoverHeardRun_.load(std::memory_order_acquire);
+        return hoverListening() && run == hoverRun_.load(std::memory_order_acquire) ? run : 0;
+    }
+    // Set once, before IQ flows.  mayStart is asked on the main thread, keyed on the
+    // audio thread for every block while it plays.
+    void setHoverTxGuards(std::function<bool()> mayStart, std::function<bool()> keyed);
+
 signals:
+    void hoverListeningChanged();   // or hoverHeard
     void runningChanged();
     void levelsChanged();
     void volumeChanged();
@@ -1134,7 +1158,9 @@ private:
     void pushNrState();
     // Push the current AGC mode (SetRXAAGCMode).  No-op when closed.
     void pushAgcMode();
+    void applyAgcMode_(int ch);
     void pushAgcThresh();   // re-derive AGC ceiling from agcThreshDb_
+    void applyAgcThresh_(int ch);
     // Auto AGC-T re-track: read the floor provider, derive+apply the knee WITHOUT
     // persisting (the timer path — no QSettings write spam).  No-op unless the
     // latch is on, the channel is open, and the floor reads valid.
@@ -1176,6 +1202,7 @@ private:
                          double *lo, double *hi) const;
     void recomputePassband();   // store + emit passbandChanged
     void applyModeFilterRx2();
+    void applyModeFilterTo_(int ch, const QString &mode, int bw);
     void recomputePassbandRx2();
 
     // ── Task #44 Phase 2 — analyzer (re)config helpers ───────────────
@@ -1238,6 +1265,38 @@ private:
     std::vector<double> rx2OutBuf_;
     std::vector<double> rx2NbBuf_;
     std::vector<double> rx2L_;
+
+    // Hover to listen.  Locks, outermost first: channelMtx_, hoverLifeMtx_, hoverMtx_.
+    // The IQ side takes only hoverMtx_, so opening the channel never holds up the audio.
+    void openHover_();                        // these four with hoverLifeMtx_ held
+    void closeHover_();
+    void configureHover_(bool sub);
+    bool aimHover_(double offsetHz);
+    void hoverFollowRx1_(bool open);          // from openRx1 / closeRx1
+    void feedHover_(const double *block, bool sub);
+    bool mixHover_(int nframes);              // audio thread; false: nothing to do
+    void sayHoverChanged_();
+    static constexpr int  hoverChannel_ = 3;  // 0 RX1, 1 TX, 2 RX2
+    std::mutex            hoverLifeMtx_;
+    std::mutex            hoverMtx_;          // held across fexchange0, as rx2Mtx_ is
+    bool                  hoverOpened_ = false;      // written under both
+    bool                  hoverRx1Open_ = false;     // hoverLifeMtx_
+    std::atomic<bool>     hoverWanted_{false};
+    std::atomic<bool>     hoverPlaying_{false};
+    std::atomic<bool>     hoverSub_{false};
+    std::atomic<unsigned> hoverRun_{0};       // the last start's
+    std::atomic<unsigned> hoverHeardRun_{0};  // the last of them that sounded
+    std::atomic<double>   rxShiftHz_{0.0};    // the main receiver's own (setRxShiftHz)
+    std::function<bool()> hoverMayStart_, hoverKeyed_;
+    std::vector<double>   hoverOut_;          // hoverMtx_
+    unsigned              hoverFedRun_ = 0;
+    int                   hoverStale_ = 0;
+    int                   fexErrHover_ = 0;
+    lyra::dsp::MonitorRing hoverRing_{8192};  // mono, IQ side to audio thread
+    unsigned              hoverMixRun_ = 0;   // audio thread from here
+    bool                  hoverPrimed_ = false;
+    double                hoverMix_ = 0.0;    // 0 the receivers alone, 1 the preview up
+    std::vector<double>   hoverPcm_, hoverDuck_;
     int         outSize_ = 0;
     bool        opened_  = false;
     bool        running_ = false;

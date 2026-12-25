@@ -186,6 +186,13 @@ enum RadioCommand: Equatable, Sendable {
     case toggleRecording
     /// Turns the zero-beat indicator on or off.
     case setZeroBeat(Bool)
+
+    // Hover to listen: a receiver's signal at `hz` (a carrier, as a click there) plays while the
+    // receivers drop to a low level. The dial stays. A move does nothing once it has ended. Every
+    // start has a run of its own; a stop names the one it means, and leaves any later one alone.
+    case setHoverListen(Bool)
+    case startHoverListen(ReceiverID, hz: Int64, run: UInt32), moveHoverListen(ReceiverID, hz: Int64)
+    case stopHoverListen(run: UInt32)
 }
 
 /// The deck's protection toggles, by the label the engine takes.

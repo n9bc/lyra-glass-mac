@@ -102,6 +102,7 @@ bool WdspEngine::openRx2()
 
 void WdspEngine::closeRx2()
 {
+    if (hoverSub_.load(std::memory_order_relaxed)) stopHoverListen();
     haveRx2_.store(false, std::memory_order_release);
     subMixActive_.store(false, std::memory_order_relaxed);
 
@@ -190,6 +191,7 @@ void WdspEngine::feedIqRx2(const double *iq, int nframes)
         }
         feedRx2Spectrum(blockPtr);
         api.fexchange0(rx2Channel_, blockPtr, rx2OutBuf_.data(), &fexErrRx2_);
+        feedHover_(blockPtr, true);
         rx2Accum_.erase(rx2Accum_.begin(),
                         rx2Accum_.begin() + static_cast<std::ptrdiff_t>(blockDoubles));
     }
@@ -199,6 +201,7 @@ void WdspEngine::applyModeFilterRx2()
 {
     if (!rx2Opened_)
         return;
+    stopHoverListen();
     const WdspApi &api = wdsp_->api();
     if (api.SetRXAMode)
         api.SetRXAMode(rx2Channel_, modeToWdsp(modeRx2_));

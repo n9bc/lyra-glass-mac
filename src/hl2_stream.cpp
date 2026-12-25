@@ -6599,6 +6599,17 @@ bool HL2Stream::cwKeyerBusy() const noexcept {
     return cwKeyer_ && cwKeyer_->busy();
 }
 
+bool HL2Stream::keyedNow() const noexcept {
+    constexpr auto r = std::memory_order_relaxed;
+    return mox_.load(std::memory_order_acquire) || cwxPttDown_.load(r) || cwxKeyDown_.load(r)
+        || ep6JackKeys_.load(r) || (cwLineTrusted_.load(r) && !ep6KeyUp_.load(r));
+}
+
+bool HL2Stream::keyedOrAbout() const {
+    return keyedNow() || hostKeyed_() || fsmRunning_ || cwKeyerBusy() || cwKeyingActive_
+        || cwWatch_ == CwWatch::Over;
+}
+
 void HL2Stream::noteEp6Header_(const lyra::wire::Ep6Telemetry& t) {
     auto& m = ep6Cw_;
     // Packets arrive in bunches, so their arrival says nothing about time.  The

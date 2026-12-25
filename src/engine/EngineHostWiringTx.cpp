@@ -86,6 +86,17 @@ void streamToEngine(lyra::ipc::HL2Stream *stream, lyra::dsp::WdspEngine *wdspEng
         QObject::connect(stream, &lyra::ipc::HL2Stream::rxShiftHzChanged,
                          wdspEngine, &lyra::dsp::WdspEngine::setRxShiftHz);
 
+        // Hover to listen never plays on transmit.  It ends on the press, before the wire
+        // keys, and on CW, which leaves MOX alone; the audio thread looks for itself too.
+        QObject::connect(stream, &lyra::ipc::HL2Stream::moxIntentPulse,
+                         wdspEngine, &lyra::dsp::WdspEngine::stopHoverListen);
+        QObject::connect(stream, &lyra::ipc::HL2Stream::txDisplayActiveChanged,
+                         wdspEngine, [wdspEngine](bool on) { if (on) wdspEngine->stopHoverListen(); });
+        QObject::connect(stream, &lyra::ipc::HL2Stream::runningChanged,
+                         wdspEngine, &lyra::dsp::WdspEngine::stopHoverListen);
+        wdspEngine->setHoverTxGuards([stream] { return !stream->keyedOrAbout(); },
+                                     [stream] { return stream->keyedNow(); });
+
         // #105 CW-2 — one CW pitch.  WdspEngine::cwPitchHz (the RX pitch / marker,
         // edited from the Tuning panel + the CW tab) is the single source; feed it
         // to the stream so the keyed CW carrier offset lands on the marker and the

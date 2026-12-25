@@ -11,6 +11,7 @@
 
 - On the **Levels** card, check that **Mute** is off, then raise **Vol** and **AF**.
 - Choose the speaker in **Settings**, on the **Speaker and Sound** page.
+- Or click **What's wrong?** in the title bar and pick **No sound**.
 
 ### The title bar
 
@@ -19,6 +20,7 @@
 - **Audio**: hear the last 15 seconds again. Press it again for 15 more, up to a minute. **Stop** goes back to the live audio.
 - **Band**: go back 15 seconds on the whole band. See Rewinding the band.
 - **Video**: record this window with its sound, for 15 or 30 seconds. A red countdown shows while it records. **Stop** ends it early and keeps the video so far. Videos are kept in Movies, in the Lyra Glass folder.
+- **What's wrong?**: find the cause of a problem. In a narrower window it is a question mark, and in a very narrow one it is only in the Help menu.
 - **View**: every card, layout and color scheme.
 - **The gear**: Settings.
 
@@ -61,6 +63,17 @@ Some layouts bring their own colors and background picture. To pick the colors y
 - **Lock**, on the Frequency card, stops the frequency from changing.
 - **Split** transmits on another frequency: 1 kHz up on CW, 5 kHz up on voice. Click the TX frequency to have the step buttons move it.
 - **Width lock**, the link button between RX and TX on the Filter card, keeps the transmit width the same as the receive width, never below 1000 Hz. After a mode change they can differ: the button goes dark, and a click matches them again. It doesn't show on CW or FM.
+
+### Hearing a signal before you tune to it
+
+Turn on **Listen**, under the waterfall, then rest the pointer on a signal in the spectrum or waterfall. After about half a second you hear that signal, and the dial stays where it is. A sign by the pointer shows its frequency. If the spectrum is popped out, click the bar at the top of its card once first.
+
+- **Your own frequency** turns low meanwhile, so you still notice a caller. It comes back when you move the pointer off the spectrum.
+- **Another signal**: move the pointer to it.
+- **Clicking, scrolling, tuning or switching to another window** ends it. Move the pointer to start again.
+- **It sounds** as that spectrum's mode, filter and volume make it, without noise reduction, squelch, notches or the receive equalizer.
+- **It never plays** while you transmit, while that receiver is muted, or while the band replays.
+- **Recordings, decoders and other programs** still get your own frequency.
 
 ### Listening on two frequencies
 
@@ -287,6 +300,17 @@ In the spectrum:
 - **Right-click**: add or remove a notch.
 
 ## If something goes wrong
+
+### What's wrong?
+
+Click **What's wrong?** in the title bar, or pick it in the Help menu. Then pick the problem: no sound, no power out, CW won't send, weak or distorted receive, or no spectrum. Lyra Glass looks at its settings and readings, and says what it finds and how to put it right. It changes nothing itself and never transmits.
+
+- **This is stopping it**, or **This is causing it**, comes first. Start there.
+- **Worth checking** lists settings that can cause the problem, but may be just as you want them.
+- **Check these yourself** lists what Lyra can't see, such as the antenna, the speaker and the amplifier.
+- A button under a cause shows the card, or opens the page of Settings, where you can change it. A cause goes away soon after you put it right.
+
+### Other help
 
 - **It won't transmit**: check that TX is on, and that no red **Live** button shows in the title bar: click it. If a message shows on the Transmit card or in the title bar, that is the reason.
 - **It won't connect**: only one program can use the radio at a time. Quit any other one first.

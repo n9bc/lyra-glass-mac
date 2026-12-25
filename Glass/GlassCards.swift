@@ -209,12 +209,23 @@ extension CardID {
     }
 }
 
-/// The View menu again, in the title bar: every card, ticked while it is open. The gear beside it opens Settings.
+/// The View menu again, in the title bar: every card, ticked while it is open. The gear beside it opens Settings, and
+/// What's wrong? on its left looks for the cause of a problem.
 struct ViewControl: View {
     @Environment(GlassDesk.self) private var desk
     @State private var frame = CGRect.zero
     var body: some View {
         HStack(spacing: 6) {
+            if desk.boardWidth >= HubView.roomy {
+                Chip(title: WhatsWrongWindow.title, on: false) { WhatsWrongWindow.show() }.fixedSize().help(WhatsWrongWindow.help)
+            } else if desk.boardWidth >= 520 {
+                Button { WhatsWrongWindow.show() } label: {
+                    Image(systemName: "questionmark.circle.fill").font(.system(size: 13, weight: .semibold)).frame(width: 26, height: 22).contentShape(.rect)
+                }
+                .buttonStyle(.plain).foregroundStyle(.white.opacity(0.85))
+                .help(WhatsWrongWindow.help)
+                .accessibilityLabel(WhatsWrongWindow.title)
+            }
             Chip(title: "View \u{25BE}", on: false) { desk.openViewMenu?(frame) }
                 .fixedSize()
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame = $0 }

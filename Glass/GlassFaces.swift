@@ -208,7 +208,8 @@ struct LiveStack: View {
                     // Each spectrum tunes its own VFO, whichever has the arrow keys.
                     focused: receiver, status: caps.control(.spectrumTuning),
                     send: { let now = desk.backend.snapshot; desk.backend.send(now.keepingTxWide($0.withoutRit(now.heldRitHz))) },
-                    notches: s.dsp.notches, notchStatus: caps.control(.notches)))
+                    notches: s.dsp.notches, notchStatus: caps.control(.notches),
+                    hover: desk.canHoverListen ? HoverListenInputs(accent: lit) : nil))
             divider(panes: panes).offset(y: top)
         }
         .clipShape(.rect(cornerRadius: 9))

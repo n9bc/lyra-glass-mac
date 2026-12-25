@@ -204,6 +204,7 @@ P2RxBridge *runningP2(LyraEngineFacade *)
     LYRA_CHANGE(we, &WdspEngine::squelchChanged, dsp);
     LYRA_CHANGE(we, &WdspEngine::apfChanged, dsp);
     LYRA_CHANGE(we, &WdspEngine::notchesChanged, dsp);
+    LYRA_CHANGE(we, &WdspEngine::hoverListeningChanged, dsp);
     LYRA_CHANGE(we, &WdspEngine::spanChanged, dsp);
     LYRA_CHANGE(pr, &Prefs::modeChanged, dsp);
     LYRA_CHANGE(pr, &Prefs::modeRx2Changed, dsp);
@@ -753,8 +754,10 @@ P2RxBridge *runningP2(LyraEngineFacade *)
         d.passbandHighHzRx2 = we->passbandHighHzRx2();
     }
     // copySpectrumRx2 returns 0 unless the RX2 analyzer is wanted (map §5).
-    if (WdspEngine *we = [self engineDsp])
+    if (WdspEngine *we = [self engineDsp]) {
         d.rx2SpectrumAvailable = we->rx2SpectrumWanted();
+        d.hoverRun = we->hoverHeard();
+    }
 
     // Prefs defaults where there are no Prefs (EngineState.Display's).
     d.dbMin = -130.0;

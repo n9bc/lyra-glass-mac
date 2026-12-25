@@ -175,7 +175,7 @@ enum LiveSnapshotMapper {
                 mainFilterHz: filterEdges(low: d.passbandLowHz, high: d.passbandHighHz),
                 gridLevel: d.gridLevel, targetFps: d.targetFps,
                 noiseFloorVisible: d.noiseFloorEnabled, noiseFloorRGB: d.noiseFloorRGB,
-                cursorReadout: d.cursorReadout,
+                cursorReadout: d.cursorReadout, hoverRun: d.hoverRun,
                 spotMaxLabels: overlays.spotDisplayMax,
                 bandEdges: d.bandPlanEdges ? overlays.bandEdges.map(bandEdge) : [],
                 classEdges: d.bandPlanClassEdges ? overlays.classEdges.map(bandEdge) : [],

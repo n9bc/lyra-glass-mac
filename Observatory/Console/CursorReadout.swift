@@ -9,9 +9,17 @@ final class CursorReadoutModel {
     /// The pointer in the pane's (top-left origin) coordinates; nil while it is outside, a
     /// button is held, or it sits over the dB scale (the Qt panadapter hid the readout then).
     var point: CGPoint?
+    /// What this pane plays while hover to listen is on; nil while it plays nothing.
+    var listeningHz: Int64?
+    /// Its run, by which the engine says that it sounds.
+    var listeningRun: UInt32 = 0
 
     func update(_ p: CGPoint?) {
         if point != p { point = p }
+    }
+    func listening(_ hz: Int64?, run: UInt32) {
+        if listeningHz != hz { listeningHz = hz }
+        if listeningRun != run { listeningRun = run }
     }
 }
 
@@ -57,6 +65,38 @@ struct CursorReadoutLabel: View {
                 .offset(x: o.x, y: o.y)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
+        }
+    }
+}
+
+/// Hover to listen's sign: what plays, by the pointer in the readout's place, lit as a switch that
+/// is on. Shown only while the engine says it plays.
+struct HoverListenSign: View {
+    let model: CursorReadoutModel
+    let accent: Color
+    let width: CGFloat
+    let height: CGFloat
+
+    nonisolated static let iconWidth: CGFloat = 17
+
+    var body: some View {
+        if let p = model.point, let hz = model.listeningHz {
+            let text = ConsoleFormat.frequency(hz)
+            let size = CGSize(width: CursorReadoutLabel.labelWidth(text) + Self.iconWidth, height: CursorReadoutLabel.labelHeight + 2)
+            let o = CursorReadoutLabel.origin(for: p, label: size, width: width, height: height)
+            HStack(spacing: 4) {
+                Image(systemName: "speaker.wave.2.fill").font(.system(size: 9, weight: .bold))
+                Text(text).font(LyraDS.Font.frequency(size: 11))
+            }
+            .foregroundStyle(.black)
+            .lineLimit(1).fixedSize()
+            .frame(width: size.width, height: size.height)
+            .background(Capsule().fill(accent))
+            .overlay(Capsule().strokeBorder(.white.opacity(0.4)))
+            .offset(x: o.x, y: o.y)
+            .allowsHitTesting(false)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Listening to \(text)")
         }
     }
 }

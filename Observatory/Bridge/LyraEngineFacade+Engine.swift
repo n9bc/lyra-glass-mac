@@ -268,6 +268,10 @@ extension LyraEngineFacade: EngineFacade {
             case .launchApp(let name): launchAppNamed(name)
             case .toggleRecording: toggleRecording()
             case .setZeroBeat(let on): setZeroBeatOn(on)
+            case .setHoverListen(let on): setHoverListenOn(on)
+            case .startHoverListen(let rx2, let hz, let run): startHoverListenRx2(rx2, offsetHz: hz, run: run)
+            case .moveHoverListen(let hz): moveHoverListen(toOffsetHz: hz)
+            case .stopHoverListen(let run): stopHoverListenRun(run)
             }
         }
     }
@@ -359,7 +363,7 @@ extension LyraEngineFacade: EngineFacade {
             peakDecayDbps: d.peakDecayDbps, smoothing: d.smoothing,
             gridLevel: d.gridLevel, targetFps: d.targetFps,
             noiseFloorEnabled: d.noiseFloorEnabled, noiseFloorRGB: d.noiseFloorRGB,
-            cursorReadout: d.cursorReadout,
+            cursorReadout: d.cursorReadout, hoverRun: d.hoverRun,
             peakShowAudioHz: d.peakShowAudioHz, peakShowDb: d.peakShowDb, peakRGB: d.peakRGB,
             scrollStepHz: d.scrollStepHz, round100: d.round100, stickyWheel: d.stickyWheel,
             bandPlanSegments: d.bandPlanSegments, bandPlanLandmarks: d.bandPlanLandmarks,

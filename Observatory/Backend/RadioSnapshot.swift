@@ -417,6 +417,8 @@ struct DisplaySnapshot: Equatable, Sendable {
     /// The frequency label that follows the pointer over the spectrum and waterfall
     /// (Prefs.cursorReadout).
     var cursorReadout = true
+    /// Which run of hover to listen sounds, as the engine reports it; 0 for none.
+    var hoverRun: UInt32 = 0
     /// The most spot labels shown at once, landmarks not counted (SpotStore displayMax; 0 = no limit).
     var spotMaxLabels = SpectrumOverlayControls.defaultMaxLabels
     /// Band-edge lines (Prefs.bandPlanEdges), in view.

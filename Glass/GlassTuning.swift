@@ -1,4 +1,4 @@
-// Lyra Glass: how the spectrum is tuned and shown (step, exact tuning, peaks, CTUN and zoom), which VFO the arrow
+// Lyra Glass: how the spectrum is tuned and shown (step, exact tuning, peaks, CTUN, listening and zoom), which VFO the arrow
 // keys tune, VFO B's filter and the RX/TX width lock. The rules are in Observatory/Console/TuningAids.swift.
 import SwiftUI
 
@@ -18,6 +18,7 @@ struct TuningControls: View {
                     Menu("Step") { steps(d) }
                     Menu("Peak Hold") { peaks(d) }
                     Menu("Zoom") { zooms(d) }
+                    Toggle("Listen Under the Pointer", isOn: Binding(get: { desk.hoverListen }, set: { desk.hoverListen = $0 }))
                 }
             } else {
                 menu("Step \(step(d)) Hz") { steps(d) }
@@ -25,6 +26,7 @@ struct TuningControls: View {
                 menu("Peak \(DisplayToolbarView.peakLabel(d.peakHold))") { peaks(d) }.help("Keep the highest level seen on the spectrum")
             }
             ctun
+            if room != .least { listen }
             if room == .less { menu("Zoom \(Self.zoom(d.zoom))") { zooms(d) } }
             if room == .full {
                 Text("Zoom").font(glassFont(10, .bold)).opacity(0.7).fixedSize()
@@ -43,6 +45,12 @@ struct TuningControls: View {
             .help(replaying ? "Go back to Live to change this"
                   : "Hold the spectrum still while you tune. Drag to move the VFO, or drag along the top edge to move the spectrum")
             .accessibilityLabel("Hold the spectrum still while tuning")
+    }
+
+    private var listen: some View {
+        Chip(title: "Listen", on: desk.hoverListen) { desk.hoverListen.toggle() }.fixedSize()
+            .help("Rest the pointer on a signal to hear it without tuning there. What you were listening to turns low meanwhile")
+            .accessibilityLabel("Hover to listen").accessibilityAddTraits(desk.hoverListen ? .isSelected : [])
     }
 
     /// What the wheel really does: exact tuning keeps it from going finer than 100 Hz.

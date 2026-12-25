@@ -1005,6 +1005,11 @@ public:
     // truth: red-on-air + panadapter TX rescale follow this so they flip for
     // QSK CW; the wire MOX bit (moxActive) is unchanged.
     bool    txDisplayActive() const { return txDisplayActive_; }
+    // Something keys the radio at this moment, by MOX, CW text or the KEY jack, as far
+    // as this side can tell.  Lock-free, any thread.
+    bool    keyedNow() const noexcept;
+    // Likewise, or is about to, or is between two words of CW.  Main thread.
+    bool    keyedOrAbout() const;
     // One-click jumps (GEN/TIME/Mem/XVTR, band-plan markers) call this with
     // the target frequency.  True = ignore the jump: we are transmitting and
     // it would leave the current amateur band or Xvtr slot (a band change

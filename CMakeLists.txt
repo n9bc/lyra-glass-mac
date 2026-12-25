@@ -116,6 +116,7 @@ qt_add_executable(lyra
     src/wdsp_engine.h
     src/wdsp_engine.cpp
     src/wdsp_engine_rx2.cpp
+    src/wdsp_engine_hover.cpp
     src/mic_source.h
     src/mic_source.cpp
     src/win_perf.cpp
@@ -1931,6 +1932,20 @@ if(APPLE)
     target_link_libraries(test_rx_spectrum_window PRIVATE ${_band_libs})
     set_target_properties(test_rx_spectrum_window PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
     add_test(NAME rx_spectrum_window COMMAND test_rx_spectrum_window)
+
+    # Hover to listen: the signal under the pointer plays, the receiver drops, and mute
+    # and transmit win.  Made-up IQ at the radio's own pace.  Built the same way.
+    #   ctest --test-dir build/glass -R '^hover_listen$'
+    add_executable(test_hover_listen EXCLUDE_FROM_ALL
+        scratch/test_hover_listen.cpp
+        "$<FILTER:$<TARGET_OBJECTS:lyra>,EXCLUDE,/src/main\\.cpp\\.o$>")
+    add_dependencies(test_hover_listen lyra)
+    target_include_directories(test_hover_listen PRIVATE src)
+    target_compile_options(test_hover_listen PRIVATE -fdeclspec)
+    target_compile_definitions(test_hover_listen PRIVATE ${_band_defs})
+    target_link_libraries(test_hover_listen PRIVATE ${_band_libs})
+    set_target_properties(test_hover_listen PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    add_test(NAME hover_listen COMMAND test_hover_listen)
 
     # A band's Full Output is saved only from a reading at full drive in use
     # (src/bridge/settings_page_pagain.cpp, HL2Stream::evalSwrProtect), on the

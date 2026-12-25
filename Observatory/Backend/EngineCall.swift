@@ -120,4 +120,8 @@ enum EngineCall: Equatable, Sendable {
     case toggleRecording
     /// `Prefs::setZeroBeatMarkers` plus `WdspEngine::setZeroBeatEnabled`.
     case setZeroBeat(Bool)
+    /// `WdspEngine`'s hover to listen; offsets are from the receiver's carrier.
+    case setHoverListen(Bool)
+    case startHoverListen(rx2: Bool, offsetHz: Double, run: UInt32), moveHoverListen(offsetHz: Double)
+    case stopHoverListen(run: UInt32)
 }
