@@ -73,4 +73,16 @@ git -C "$SERVED" -c user.name=test -c user.email=test@example.invalid commit -qm
 follow "### Update it" "## What's unfinished" "$HOME/update-it.zsh"
 nm "$APP/Contents/MacOS/Lyra Glass" | grep readme_update_probe
 open "$APP"; check_app after-update
+pkill -x "Lyra Glass" || true
+
+say "Tests for the newest fixes"
+cat > "$HOME/tests.zsh" <<'T'
+set -e
+cd ~/lyra-glass-mac
+cmake --build build --target test_wx_metar test_rx_spectrum_window test_cw_protection test_tx_rules test_tx_keying_limit test_mcp_tx_guard
+ctest --test-dir build --output-on-failure --no-tests=error -R '^(wx_metar|rx_spectrum_window|cw_protection_.*|tx_rules|tx_keying_limit|mcp_tx_guard)$'
+cd Observatory
+swift test --filter 'FirstRunSetup|UpdateCheck'
+T
+fresh_shell "$HOME/tests.zsh"
 say "Everything passed"; df -h "$HOME" | tail -1; du -sh "$HOME/lyra-glass-mac" /opt/homebrew
