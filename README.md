@@ -137,9 +137,19 @@ cmake --build build --target lyra_glass -j8
 
 **Lyra Glass on GitHub**, in the Lyra Glass menu, opens this page, so you can see what has changed.
 
+## Before you transmit
+
+Transmit is still being worked on, CW most of all. **Try it into a dummy load first, stay at the radio while it sends, and don't rely on Lyra Glass as your only protection.** The newest transmit changes pass their automatic tests, but have not been tried on a real radio yet.
+
+- **You can transmit outside the band.** Lyra Glass warns you with an amber frequency, but it doesn't stop you.
+- **Lyra can't stop the radio if the program crashes or the connection drops.** The radio then has to stop by itself. How long that takes has not been measured.
+- **SWR protection takes about a third of a second to act**, and sometimes longer.
+- **A key or foot switch that is already down can transmit** when Lyra connects again with TX on.
+
+The help lists the [other known transmit faults](docs/help/LYRA_GLASS.md#known-transmit-faults).
+
 ## What's unfinished
 
-- **CW transmit is still being worked on.** Try it into a dummy load before you use it on the air.
 - PureSignal and the antenna sweep have not been tested on a radio in Lyra Glass.
 - Radios other than the Hermes Lite 2 have not been tried.
 

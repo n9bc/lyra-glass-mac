@@ -141,6 +141,23 @@ When TX is off, TX Inhibit is on or the band is receive only, the message goes a
 
 TX off keeps the radio's power amplifier off. It can't stop what the radio does by itself. With TX off, a key or foot switch can still switch the radio's relay and the line that keys an external amplifier, and a very weak signal can still come out. If you use an amplifier, put it in standby when it must not key.
 
+### Known transmit faults
+
+These are not fixed yet. Try transmitting into a dummy load first, and stay at the radio while it sends.
+
+- **Band edges**: Lyra warns you, but it doesn't stop you from transmitting outside the band.
+- **A crash or a lost connection**: Lyra can't stop the radio then. The radio has to stop by itself, and how long that takes has not been measured.
+- **SWR protection** needs about a third of a second to act, and sometimes longer.
+- **A key or foot switch that is already down** when Lyra connects can transmit if TX is on. Turn TX off before you connect again.
+- **TUNE with Drive at 0%**: a key that closes while TUNE is on can transmit.
+- **Changing mode** doesn't end a voice transmission. Press MOX first.
+- **Changing the pitch or a transverter's settings while you transmit** next to a transverter's edge can bring the radio's amplifier back on. Stop first.
+- **Drive in split** is remembered for VFO A's band, not for the band you transmit on. Check **Drive** before you send.
+- **After SWR protection or Max output cuts the power**, a connected program can leave **Drive** lower than you set it. Check it.
+- **Max output** (in **Settings**, the amplifier limit) can stop you a little early on voice peaks, and doesn't act again on TUNE after it has cut the power.
+- **Any connected program can end TUNE**, whoever started it.
+- **CW** has no sidetone on the Mac, and the receiver isn't muted while you send. A button can still show that it is sending after a stop.
+
 ### FM repeaters
 
 In FM the Transmit card gets repeater buttons. Choose **−** or **+** to transmit below or above the frequency you hear, and pick the offset and tone beside them. The card always says where you will transmit. **Simplex** goes back to the frequency you hear.
