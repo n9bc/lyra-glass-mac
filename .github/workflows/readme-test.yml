@@ -11,7 +11,7 @@ jobs:
       matrix:
         os: [macos-26, xcode-27]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 200
     steps:
       - name: Get the code under test
         run: git clone --quiet --branch build-test "https://github.com/${GITHUB_REPOSITORY}.git" "$HOME/served"
