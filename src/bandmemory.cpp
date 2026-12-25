@@ -24,16 +24,21 @@ QString bandMemPfx() {
 BandMemory::BandMemory(Prefs *prefs, lyra::ipc::HL2Stream *stream,
                        QObject *parent)
     : QObject(parent), prefs_(prefs), stream_(stream) {
-    dueTimer_.setInterval(50);
+    dueTimer_.setInterval(5);
     connect(&dueTimer_, &QTimer::timeout, this, &BandMemory::applyDueDrive);
     if (stream_) {
-        // The next key-down must have it, however soon it comes.
+        // At once after MOX, so that the slider shows it before the next key-down.  In
+        // split one that comes sooner goes out with what it shows, and this waits for its end.
         connect(stream_, &lyra::ipc::HL2Stream::moxActiveChanged, this, [this](bool on) {
             if (!on && dueTimer_.isActive()) QTimer::singleShot(0, this, &BandMemory::applyDueDrive);
         });
-        connect(stream_, &lyra::ipc::HL2Stream::moxIntentPulse, this, [this] {
-            if (dueTimer_.isActive() && !stream_->carrierPossible()) applyDueDriveNow();
-        });
+        // The next carrier may follow in a few milliseconds, or be another band's now.
+        const auto look = [this] { if (dueTimer_.isActive()) applyDueDrive(); };
+        connect(stream_, &lyra::ipc::HL2Stream::carrierDown, this, look);
+        connect(stream_, &lyra::ipc::HL2Stream::moxIntentPulse, this, look);
+        connect(stream_, &lyra::ipc::HL2Stream::splitEnabledChanged, this, look);
+        connect(stream_, &lyra::ipc::HL2Stream::rptActiveChanged, this, look);
+        connect(stream_, &lyra::ipc::HL2Stream::vfoBHzChanged, this, look);
     }
     if (stream_) {
         connect(stream_, &lyra::ipc::HL2Stream::rx1FreqChanged,
@@ -98,8 +103,10 @@ BandMemory::BandMemory(Prefs *prefs, lyra::ipc::HL2Stream *stream,
         // 5W on 10m, so each band gets its own remembered value.
         // Focused lambda writes only the tuneDrive key (the saveCurrent
         // path would re-write the 4 panadapter keys unnecessarily on
-        // every drive nudge).
-        connect(prefs_, &Prefs::tuneDrivePctChanged, this,
+        // every drive nudge).  Set, not changed: the same value again
+        // counts too, against a band's that waits.  Not from TCI, which
+        // doesn't set that.
+        connect(prefs_, &Prefs::tuneDrivePctSet, this,
                 [this]() {
                     if (!applying_) dueTune_.reset();
                     if (applying_ || currentBand_.isEmpty()) return;
@@ -350,18 +357,19 @@ void BandMemory::saveCurrent() {
     s.setValue(p + QStringLiteral("wfMax"), prefs_->waterfallDbMax());
 }
 
+bool BandMemory::txMoved() const {
+    // Without split, and with the repeater shift, VFO A is what transmits.
+    return !stream_->splitEnabled() || stream_->rptActive()
+        || dueTxBand_ != bandNameFor(int(stream_->vfoBHz()));
+}
+
 void BandMemory::applyDueDrive() {
-    // Once it waits, a pause between CW words is not yet the end.
-    const bool wait = stream_
-        && (dueTimer_.isActive() ? stream_->sending() : stream_->transmitting());
-    if (wait && (dueDrive_ || dueTune_)) {
+    // Where only receive has moved, a pause between CW words is not yet the end.
+    if (stream_ && (dueDrive_ || dueTune_)
+        && (txMoved() ? stream_->carrierPossible() : stream_->sending())) {
         dueTimer_.start();
         return;
     }
-    applyDueDriveNow();
-}
-
-void BandMemory::applyDueDriveNow() {
     dueTimer_.stop();
     // Under the applying_ guard, so the save callbacks above don't re-write
     // what we just restored.
@@ -411,6 +419,8 @@ void BandMemory::applyBand(const QString &band) {
     //                           blast keying is the explicit failure case
     //                           this task addresses).
     if (stream_) {
+        if (!stream_->splitEnabled()) dueTxBand_.reset();
+        else if (!dueDrive_ && !dueTune_) dueTxBand_ = bandNameFor(int(stream_->vfoBHz()));
         dueDrive_ = s.contains(p + QStringLiteral("txDrive"))
             ? s.value(p + QStringLiteral("txDrive")).toInt()
             : 0;

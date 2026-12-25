@@ -1055,6 +1055,8 @@ public:
     // Before PA gain, so 255 is full drive on every band.  A power reading is
     // a full-drive one by this, not by txDriveLevel().
     int     driveInUseRaw() const;
+    // txDriveLevel() is that of a fold, until the next key-down, not what was set.
+    bool    driveFolded() const { return swrFolded_; }
     // Drive byte actually emitted by applyTxPower_ after digital-mode cut,
     // watts-cap ceiling, family volume, and (HL2 P1 only) CW fold.  P2 HP
     // analog drive [345] must read this, not the operator slider.
@@ -1490,7 +1492,9 @@ public slots:
     // every moxActiveChanged(false) edge by the ctor's self-wired
     // safety so a stray MOX click after a tune session can't re-emit
     // the carrier.  Not persisted — operator must explicitly arm.
-    void setTuneEnabled(bool on);
+    // Returns whether Tune is on now.  It can be refused, and under MOX that also stops
+    // transmitting: who asked must not ask for MOX then, or the stop is undone.
+    bool setTuneEnabled(bool on);
     // Arm/disarm the continuous two-tone generator.
     // Mutually exclusive with Tune and the noise stimulus, and
     // auto-cleared when MOX drops.
@@ -1995,6 +1999,9 @@ signals:
     // the keydown gets cancelled mid-mox_delay; the pulse decays via the
     // UI timer regardless.
     void moxIntentPulse();
+    // The MOX bit went off the wire.  When MOX is pressed again on the way down, this is
+    // all that comes in between, and the bit is back a few milliseconds later.
+    void carrierDown();
     // TX-0c-pa-debug — fires on operator-set changes to the safety
     // timeout + bypass.  Settings UI binds via Q_PROPERTY; persistence
     // lives in the setter.
@@ -2015,9 +2022,9 @@ signals:
     // TX-0c-pa-drive — operator-tunable drive DAC level changed (via
     // Settings SpinBox or persistence reload).  Raw 0..255 wire value.
     void txDriveLevelChanged(int level);
-    // Emitted ONLY by setTxDriveLevel() (slider, TCI, per-band restore) — NOT
-    // by a fold or by its end.  Lets BandMemory save the operator's drive
-    // without the reduced one.
+    // Emitted ONLY by setTxDriveLevel() (slider, TCI, per-band restore), also
+    // for the value it has already — NOT by a fold or by its end.  Lets
+    // BandMemory save the operator's drive without the reduced one.
     void txDriveSetByOperator(int level);
     // TX-0c-tune — tune-tone armed state changed (via TX panel button,
     // operator unarm, or the moxActiveChanged(false) safety auto-clear).
@@ -2266,10 +2273,11 @@ private:
     void setPaHold_(PaHold why, bool on);
     // But at 0% drive MOX doesn't get it either.  In CW that is Tune, which makes no
     // power there, or a MOX that is ending; outside CW it is voice without power, and a
-    // key that closes under it would have some.  Tune there has a drive of its own.
+    // key that closes under it would have some.  Tune there has a drive of its own.  The
+    // drive raised, that key has to be let go first.
     bool paHoldDue_() const {
         return paHolds_ != 0 && !onProtocol2_()
-            && (!mox_.load(std::memory_order_relaxed)
+            && (!mox_.load(std::memory_order_relaxed) || keyUnderHold_
                 || (driveZero_() && (cwModeSet_() || !tuneEnabled_.load(std::memory_order_relaxed))));
     }
     bool cwModeSet_() const {
@@ -2298,6 +2306,9 @@ private:
     enum class KeyBlock { None, Locked, Release };
     enum class KeyLine { Up, Down, Unknown };
     KeyLine keyLine_() const;
+    // At 0% drive nothing has the PA outside CW, and a key is closed: Tune, with its own
+    // drive, would bring the PA to that key.
+    bool tuneMeetsKey_() const;
     lyra::engine::txrules::GateInput locks_(bool tune = false) const;   // the gate's inputs but a held key
     // The transverters' part in it, for what is really sent (engine/TxRules.h), with VFO A
     // and the transmit dial there.
@@ -3255,7 +3266,8 @@ private:
         int     verdict  = 0;          // 1 bad, -1 good, 0 in a gap
         qint64  verdictNs = 0;         // how long it has held in this element
         qint64  badNs    = 0;          // key-down time that was bad (dwell)
-        bool    over(int now, qint64 ns, qint64 dwellNs);   // true: a full dwell
+        qint64  goodNs   = 0;          // and good since then; `clearNs` of it clears that
+        bool    over(int now, qint64 ns, qint64 dwellNs, qint64 clearNs);   // true: a full dwell
     };
     struct {                           // EP6 thread only, but for resetEp6Cw_
         qint64  heardNs  = 0;          // since connecting, up to kKeyLineKnownNs
@@ -3277,7 +3289,9 @@ private:
     QString cwStopWhy_;                // for as long as the stop lasts
     QString cwStopText_;               // that, but empty while MOX is on
     qint64  cwLineMs_       = -kCwQuietMs;   // when the watch last saw it down
+    qint64  keyUnderMoxMs_  = -1;      // the same for a key under this MOX; -1 none yet
     KeyBlock keyBlock_      = KeyBlock::None;
+    bool    keyUnderHold_   = false;   // Release: it closed under MOX without the PA
     bool    cwFilterHeld_   = false;   // cwFilterDiffers_(), as syncKeyBlock_ last saw it
     bool    filterMoving_   = false;   // filterMoves_(), until it is over
     bool    moveLineLow_    = false;   // the line was low since then: high is a key that closed
@@ -3286,8 +3300,8 @@ private:
     bool    keyWasHeld_     = false;   // down as the last session ended, blocked
     lyra::engine::txrules::Refusal keyRefused_ = lyra::engine::txrules::Refusal::None;
     bool    keyRefusedItself_ = false; // KeyHeld: the key's own press, not the host's
-    bool    keyRefusedTune_ = false;   // a transverter's: it was Tune, and voice may be fine
-    lyra::engine::txrules::XvtrTx xvtrSeen_;   // xvtrTx_(), as syncXvtrTx_ last saw it
+    bool    keyRefusedTune_ = false;   // it was Tune, and voice may be fine: a transverter's, or a closed key
+    lyra::engine::txrules::XvtrTx xvtrSeen_;   // xvtrTx(), as syncXvtrTx_ last saw it: for its stop only
     bool    paOverlay_      = false;   // a transverter keeps the PA off, as last sent
     bool    paOverlayDue_   = false;   // that has to change, on receive
     bool    xvtrStopped_    = false;   // stopForXvtr_(), until the next press or for a while

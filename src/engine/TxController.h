@@ -89,7 +89,7 @@ signals:
 
 private:
     State state() const;
-    void apply(Step s);
+    bool apply(Step s);         // false: Tune was refused
 
     lyra::ipc::HL2Stream *stream_ = nullptr;
     bool live_ = true;

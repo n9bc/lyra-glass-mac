@@ -821,6 +821,7 @@ signals:
     void txDbMaxChanged();
     void tuneDriveModeChanged();
     void tuneDrivePctChanged();
+    void tuneDrivePctSet();        // by every setTuneDrivePct(), also to the same value
     void fixedTuneDrivePctChanged();
     void tciRxGainDbChanged();
     void remotePasswordChanged();

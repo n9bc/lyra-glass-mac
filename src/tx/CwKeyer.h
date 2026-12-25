@@ -17,6 +17,7 @@
 // Absolute-deadline scheduling: each element holds its bit until a
 // steady_clock deadline that accumulates element durations, so
 // per-element scheduler jitter does not drift the overall WPM. The
+// thread has real-time priority, so that an edge is not late either. The
 // wait is condvar-interruptible so abort() / shutdown break a
 // long dah immediately.
 //

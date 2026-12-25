@@ -68,6 +68,7 @@ public:
 signals:
     void moxActiveChanged(bool on);
     void moxIntentPulse();
+    void carrierDown();
     void txTimeoutFired();
     void logLine(const QString &s);
 

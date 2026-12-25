@@ -18,6 +18,7 @@
 #include "wire/RadioNet.h"
 #include "wire/RbpFilter.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -63,6 +64,18 @@ namespace {
 int g_out_control_idx = 0;
 int g_previous_tx_bit = 0;
 std::atomic<int> g_pa_frames_first{0};   // send_pa_frame_next(): datagrams still to come
+
+// Software CW has its key in every datagram, but a command waits up to 25 ms for its
+// turn: after a tune the first dit would start on the old frequency.  So as the key
+// closes, a frame that the radio may not have yet goes first.  The EP2 writer's own.
+struct Told {
+    std::array<unsigned char, 4> c{};    // C1..C4 of the last such frame
+    int datagrams = 0;                   // that had them: one can be lost
+    int first = 0;                       // datagrams still to come that begin with it
+};
+Told g_told_tx_freq;                     // case 1
+Told g_told_drive;                       // case 10, with the PA bits
+bool g_key_down = false;                 // in the last sample sent
 
 // Sample-slot counts mirroring the reference per-USB-frame
 // budget.  Reference uses literal `63` / `2 * 63` / `8 * 63`
@@ -846,7 +859,11 @@ static void cw_wire_probe(unsigned char C0, unsigned char C1,
     }
 }
 
-void restart_control_frames() { g_out_control_idx = 0; }
+void restart_control_frames() {
+    g_out_control_idx = 0;
+    g_told_tx_freq = g_told_drive = {};
+    g_key_down = false;
+}
 
 void send_pa_frame(int copies) {
     std::array<std::uint8_t, kFpgaPayloadBytes> buf{};   // the samples stay silent
@@ -861,6 +878,33 @@ void send_pa_frame(int copies) {
 
 void send_pa_frame_next() {
     g_pa_frames_first.store(2, std::memory_order_release);
+}
+
+// Does the key of software CW close in these samples?  Bit 0 of TX I, which is that
+// only while the CW keyer is on (sendProtocol1Samples).
+static bool key_closes(const char* out_bufp) {
+    bool closes = false;
+    for (int i = 0; i < 2 * kSampleSlotsPerFrame; ++i) {
+        const bool down = prn->cw.cw_enable && (out_bufp[8 * i + 5] & 1);
+        closes |= down && !g_key_down;
+        g_key_down = down;
+    }
+    return closes;
+}
+
+using ComposeCase = void (*)(unsigned char&, unsigned char&, unsigned char&,
+                             unsigned char&, unsigned char&);
+
+static void send_first_if_new(Told& told, ComposeCase compose) {
+    unsigned char c0 = 0;
+    std::array<unsigned char, 4> c{};
+    compose(c0, c[0], c[1], c[2], c[3]);
+    if (told.datagrams < 2 || c != told.c) told.first = 2;
+}
+
+static void note_told(Told& told, const std::array<unsigned char, 4>& c) {
+    told.datagrams = c == told.c ? std::min(told.datagrams + 1, 2) : 1;
+    told.c = c;
 }
 
 void write_main_loop_hl2(const char* out_bufp) {
@@ -883,12 +927,35 @@ void write_main_loop_hl2(const char* out_bufp) {
     // in USB frame 2.  f1_case = the case frame 2 carried, -1 when it
     // carried an IO-board frame.
     //
-    // send_pa_frame_next(): the PA frame (case 10) takes USB frame 1 instead.
+    // send_pa_frame_next(): the PA frame (case 10) takes USB frame 1 instead, or
+    // USB frame 2 behind a TX frequency (below).
     // Looked at before the MOX bit is, so a datagram that has it has all that was
     // set before it, MOX off included.
-    const bool pa_first = g_pa_frames_first.load(std::memory_order_acquire) > 0;
-    if (pa_first) g_pa_frames_first.fetch_sub(1, std::memory_order_acq_rel);
-    const bool iob = hl2iob::begin_datagram(/*f0_case=*/pa_first ? 10 : g_out_control_idx);
+    //
+    // The key of software CW closes in this datagram: the TX frequency (case 1) and the
+    // drive (case 10) that were set before it go first in the same way, if they are new.
+    // Of two, the frequency is ahead, or its first 63 samples would be on the old one;
+    // but a PA that goes off is ahead of everything.  A tune under a key that is down
+    // already waits for its turn.
+    if (key_closes(out_bufp)) {
+        std::atomic_thread_fence(std::memory_order_acquire);   // the key was read before these
+        send_first_if_new(g_told_tx_freq, compose_case_1);
+        send_first_if_new(g_told_drive, compose_case_10);
+    }
+    const bool pa_next = g_pa_frames_first.load(std::memory_order_acquire) > 0;
+    if (pa_next) g_pa_frames_first.fetch_sub(1, std::memory_order_acq_rel);
+    const bool freq_first = g_told_tx_freq.first > 0;
+    if (freq_first) --g_told_tx_freq.first;
+    const bool pa_first = pa_next || g_told_drive.first > 0;
+    if (g_told_drive.first > 0) --g_told_drive.first;
+    // The case that takes each USB frame out of turn, -1 for none.
+    std::array<int, 2> first{freq_first ? 1 : pa_first ? 10 : -1,
+                             freq_first && pa_first ? 10 : -1};
+    const bool pa_goes_off = ApolloTuner == 0 && (pa_next || (g_told_drive.c[1] & 0x08));
+    if (freq_first && pa_first && pa_goes_off) first = {10, 1};
+    // With 10 the IO-board frame waits, also where USB frame 2 is the one that has it.
+    const bool iob = hl2iob::begin_datagram(
+        /*f0_case=*/pa_first ? 10 : freq_first ? 1 : g_out_control_idx);
     int f1_case = -1;
 
     // Reference `WriteMainLoop_HL2:873` declares the C0..C4 locals
@@ -941,9 +1008,11 @@ void write_main_loop_hl2(const char* out_bufp) {
         if (txframe == 1 && iob)
             i2c_overlay = hl2iob::compose_frame(XmitBit, C0, C1, C2, C3, C4);
         if (txframe == 1 && !i2c_overlay)
-            f1_case = g_out_control_idx;
-        if (txframe == 0 && pa_first) {      // nor does this one advance it
+            f1_case = first[1] >= 0 ? first[1] : g_out_control_idx;
+        if (first[txframe] == 10) {          // nor do these two advance it
             compose_case_10(C0, C1, C2, C3, C4);
+        } else if (first[txframe] == 1) {
+            compose_case_1(C0, C1, C2, C3, C4);
         } else if (!i2c_overlay) {
             // Normal switch dispatch (networkproto1.c:946-1178).
             // All 19 cases compile-time present per Q2 eager.
@@ -1043,6 +1112,9 @@ void write_main_loop_hl2(const char* out_bufp) {
         txbptr[5] = static_cast<char>(C2);
         txbptr[6] = static_cast<char>(C3);
         txbptr[7] = static_cast<char>(C4);
+
+        if ((C0 & 0xFE) == 0x02) note_told(g_told_tx_freq, {C1, C2, C3, C4});
+        if ((C0 & 0xFE) == 0x12) note_told(g_told_drive, {C1, C2, C3, C4});
 
         cw_wire_probe(C0, C1, C2, C3, C4);  // #186 diag (LYRA_CW_DEBUG)
     }

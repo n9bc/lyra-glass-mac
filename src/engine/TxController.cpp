@@ -93,21 +93,22 @@ QString TxController::describe(const Plan &plan)
     return parts.isEmpty() ? QStringLiteral("(nothing)") : parts.join(QStringLiteral("; "));
 }
 
-void TxController::apply(Step s)
+bool TxController::apply(Step s)
 {
-    if (!stream_) return;
+    if (!stream_) return false;
     switch (s) {
     case Step::KeyMoxOn:
         stream_->requestMox(true, lyra::ipc::HL2Stream::PttSource::Manual, gate_);
         break;
     case Step::KeyMoxOff: stream_->requestMox(false); break;
-    case Step::TuneOn: stream_->setTuneEnabled(true); break;
+    case Step::TuneOn: return stream_->setTuneEnabled(true);
     case Step::TuneOff: stream_->setTuneEnabled(false); break;
     case Step::TwoToneOn: stream_->setTwoToneEnabled(true); break;
     case Step::TwoToneOff: stream_->setTwoToneEnabled(false); break;
     case Step::VoxOn: stream_->setVoxEnabled(true); break;
     case Step::VoxOff: stream_->setVoxEnabled(false); break;
     }
+    return true;
 }
 
 void TxController::press(Press p, lyra::engine::txrules::Source gate)
@@ -129,7 +130,8 @@ void TxController::press(Press p, lyra::engine::txrules::Source gate)
     } else {
         gate_ = gate;
         qInfo().noquote() << "[txctl] live:" << describe(pl);
-        for (int i = 0; i < pl.count; ++i) apply(pl.steps[i]);
+        for (int i = 0; i < pl.count; ++i)
+            if (!apply(pl.steps[i])) break;   // no MOX for a Tune that didn't come on
         gate_ = Source::Console;
     }
     emit pressed(p);

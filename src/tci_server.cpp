@@ -2449,8 +2449,8 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
         return;
     }
     // TUNE — same as the TX panel Tune button.  Parsed RX index is
-    // accepted (0 or 1); SET does not reply.  Query reports the TUN
-    // flag, not MOX.
+    // accepted (0 or 1); SET replies only when Tune is refused, that it
+    // is off.  Query reports the TUN flag, not MOX.
     if (cmd == QStringLiteral("TUNE")) {
         bool okc = false;
         (void)(args.size() >= 1 ? parseChannel(args[0], &okc) : -1);
@@ -2469,8 +2469,18 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
             // carrier armed for the next MOX.  Keys as Manual on the wire,
             // as the console's Tune button does.
             using lyra::engine::txrules::Source;
-            if (!stream_->keyDownAllowed(Source::Tci, /*cw=*/false, /*tune=*/true)) return;
-            stream_->setTuneEnabled(true);
+            // In an over of the operator's or another client's the carrier would
+            // take the place of what they send.  CW counts as theirs: nothing here
+            // says whose it is.
+            const bool itsOwn = keyOwner_ == ws && (stream_->moxRequested() || stream_->moxActive());
+            const bool others = stream_->sending() && !itsOwn;
+            if (others)
+                emit statusMessage(QStringLiteral("TCI: TUNE refused — somebody else is transmitting"));
+            if (others || !stream_->keyDownAllowed(Source::Tci, /*cw=*/false, /*tune=*/true)
+                || !stream_->setTuneEnabled(true)) {
+                sendTo(ws, QStringLiteral("tune:0,false"));
+                return;
+            }
             stream_->requestMox(true, lyra::ipc::HL2Stream::PttSource::Manual, Source::Tci);
         } else {
             stream_->requestMox(false);
@@ -2697,21 +2707,29 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
     // 2 args (rx,pct) = SET, 1 arg (rx) = GET (report, change nothing).  The
     // old `!args.isEmpty()` form treated a `drive:0` QUERY as "set drive 0%",
     // zeroing TX power.
+    // The value that shows, as the GET reports it, sets nothing: programs repeat
+    // what they see, and in BandMemory a set counts against a band's drive that waits.
+    // But not while folded: then what shows was never set, and the end of the fold
+    // would bring back the drive from before it.  Tune's percent shows no fold.
     if (cmd == QStringLiteral("DRIVE")) {
-        if (args.size() >= 2 && stream_) {
+        if (!stream_) return;
+        const int shown = qRound(stream_->txDriveLevel() * 100.0 / 255.0);
+        if (args.size() >= 2) {
             bool f = false; const int pct = args[1].toInt(&f);
-            if (f) stream_->setTxDriveLevel(
-                       qRound(qBound(0, pct, 100) * 255.0 / 100.0));
-        } else if (stream_) {
+            const int want = qBound(0, pct, stream_->maxDrivePct());   // more is held there anyway
+            if (f && (want != shown || stream_->driveFolded()))
+                stream_->setTxDriveLevel(qRound(want * 255.0 / 100.0));
+        } else {
             sendTo(ws, QStringLiteral("drive:0,%1")   // Thetis sendDrivePower: drive:<rx>,<pwr>
-                          .arg(qRound(stream_->txDriveLevel() * 100.0 / 255.0)));
+                          .arg(shown));
         }
         return;
     }
     if (cmd == QStringLiteral("TUNE_DRIVE")) {
         if (args.size() >= 2 && prefs_) {
             bool f = false; const int pct = args[1].toInt(&f);
-            if (f) prefs_->setTuneDrivePct(qBound(0, pct, 100));
+            const int want = qBound(0, pct, 100);
+            if (f && want != prefs_->tuneDrivePct()) prefs_->setTuneDrivePct(want);
         } else if (prefs_) {
             sendTo(ws, QStringLiteral("tune_drive:0,%1")  // Thetis sendTunePower: tune_drive:<rx>,<pwr>
                           .arg(prefs_->tuneDrivePct()));

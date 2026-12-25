@@ -25,8 +25,10 @@
 #include "mcp/McpEngineTxPort.h"
 #include "memorystore.h"
 #include "prefs.h"
+#include "rig/RigScope.h"
 #include "tci_server.h"
 #include "tx/CwKeyer.h"
+#include "wire/CMaster.h"
 #include "wire/Ep6RecvThread.h"
 #include "wire/ForceCandC.h"
 #include "wire/FrameComposer.h"
@@ -206,6 +208,8 @@ struct Radio {
     bool lost = false, half = false;   // this packet; its second frame is next
     double swr = 1.2;
     double fwdW = kFwdW;            // what it makes with RF on
+    double slowMs = 0;              // its power readings follow that so late: the time constant
+    double shownW = 0;              // and are here now
     bool overload = false;          // the converter clips
     // The readings as an element starts and as it ends say the opposite.
     enum class Edge { True, LooksBad, LooksGood } edge = Edge::True;
@@ -221,6 +225,8 @@ struct Radio {
     HL2Stream *stream = nullptr;
     lyra::wire::Ep6RecvThread *ep6 = nullptr;
     bool ditsOnly = false;
+    bool ring = false;              // keyed by hand on the dash contact
+    bool quiet = false;             // MOX outside CW with nobody speaking: no carrier
     std::vector<Element> pattern;   // keyed by hand when not empty
     QTimer tick;
 
@@ -296,13 +302,15 @@ struct Radio {
     // Returns the key and line bits of the status headers.
     int gateware() {
         auto *p = lyra::wire::prn;
-        static const char silence[1008] = {};
-        for (; wired && nextMs <= ms; nextMs += kDatagramMs) lyra::wire::write_main_loop_hl2(silence);
+        static char samples[1008] = {};               // text's key is in them, as the app sends it
+        const char bits = p->cw.cw_enable ? char(p->tx[0].cwx_ptt << 3 | p->tx[0].cwx) : 0;
+        for (int i = 0; wired && i < 126; ++i) samples[8 * i + 5] = samples[8 * i + 7] = bits;
+        for (; wired && nextMs <= ms; nextMs += kDatagramMs) lyra::wire::write_main_loop_hl2(samples);
         const bool pa = wired ? told.run && told.pa : (lyra::wire::ApolloTuner & 0x08) != 0;
         const bool key = jack || dash;
         const bool textKey = p->tx[0].cwx && (wired ? told.cw : bool(p->cw.cw_enable));
         const bool moxCarrier = (wired ? told.mox : bool(lyra::wire::XmitBit)) && txMode != 3 && txMode != 4;
-        rf = pa && (key || textKey || moxCarrier);
+        rf = pa && (key || textKey || (moxCarrier && !quiet));
         if (pa && key) { ++keyRf; keyRfMs = ms; }
         if (pa && key && !told.mox) ++aloneRf;
         if (pa && (key || textKey) && ms - pinsMs < kRelayMs) ++relayRf;
@@ -346,7 +354,7 @@ struct Radio {
             for (const auto &e : pattern) total += e.ms;
             double at = std::fmod(ms - patternMs, double(total));
             for (const auto &e : pattern) {
-                if (at < e.ms) { jack = e.down; left = e.ms - at; break; }
+                if (at < e.ms) { (ring ? dash : jack) = e.down; left = e.ms - at; break; }
                 at -= e.ms;
             }
         }
@@ -356,7 +364,9 @@ struct Radio {
         const bool atEdge = rf && (ms - rfOnMs < kErrMs || left <= kErrMs);
         const double now = edge == Edge::True || !atEdge ? swr : edge == Edge::LooksBad ? 50.0 : 1.0;
         const double rho = (now - 1.0) / (now + 1.0);
-        sent.emplace_back(rf ? rawFor(fwdW) : 0, rf ? rawFor(fwdW * rho * rho) : 0);
+        const double makes = rf ? fwdW : 0;
+        shownW = slowMs > 0 ? shownW + (makes - shownW) * (1 - std::exp(-cycleMs / slowMs)) : makes;
+        sent.emplace_back(rawFor(shownW), rawFor(shownW * rho * rho));
         while (sent.size() > size_t(kErrMs / cycleMs) + 1) sent.pop_front();
         if (frames) {                                 // overload, forward, reverse, supply
             header(0x00 | bits, overload ? 0x0100 : 0, 0);
@@ -366,10 +376,11 @@ struct Radio {
         }
         if (rf) ++rfSamples;
     }
+    double cycleMs() const { return 4 * 19 * 1000.0 / (48000 << rateBitsOf(*stream).load()); }
     // The frames of the next `forMs`, all at once.  A frame carries 19 samples of
     // each of the four receivers.
     void run(double forMs) {
-        const double cycleMs = 4 * 19 * 1000.0 / (48000 << rateBitsOf(*stream).load());
+        const double cycleMs = this->cycleMs();
         for (owedMs += forMs; owedMs >= cycleMs; owedMs -= cycleMs) cycle(cycleMs);
     }
 
@@ -5875,7 +5886,7 @@ static void xvtrChanges(Rig &r, On on) {
         {"VFO A in", true, [&] { splitAt(r, k20, 14060000); }, [&] { st.setRx1FreqHz(k2m); }},
         {"VFO A out, PA on", true, [&] { xv.two(true); splitAt(r, k2m, k70); }, [&] { st.setRx1FreqHz(k20); }},
         {"VFO A out, simplex, PA on", true, [&] { xv.two(true); simplexAt(r, k2m); }, [&] { st.setRx1FreqHz(k20); }},
-        {"repeater on", true, [&] { splitAt(r, k2m, k70); }, [&] { st.setRptActive(true); }},
+        // The repeater button isn't refused: xvtr-repeater.
         {"VFO B in a shift", true, [&] { low(); high(true, 117e6); splitAt(r, 145500000, 145100000); st.setRptActive(true); },
          [&] { st.setVfoBHz(146100000); }},
         {"memory", true, [&] { low(); high(true, 117e6); simplexAt(r, 145400000); }, [&] { memories.recall(0); }},
@@ -6072,6 +6083,161 @@ static void xvtrMoves(Rig &r) {
     st.setXvtrSlots(nullptr);
 }
 
+// The repeater button puts split on first, which may use two transverters, and then says
+// it is a shift, which may not.  On the air that stops it, but the flag stays with split:
+// without it the next key-down would pass for a satellite's split.
+static void xvtrRepeater(Rig &r) {
+    auto &st = r.st;
+    st.setOcAccessory(OcAccessory::Off);
+    st.setCwHangDelayMs(0);
+    st.setCwKeyerSpeedWpm(5);
+    const std::string name = caseName;
+    const auto saved = [](const char *key) { return QSettings().value(key).toBool(); };
+    {
+        // Nothing saved: Lyra's own examples, all with the PA off, so there is no RF to see.
+        lyra::ui::XvtrSlots shipped(&st, nullptr);
+        for (const On on : {On::Mox, On::Tune, On::Text}) {
+            const std::string in = name + ", as shipped, "
+                + (on == On::Mox ? "MOX" : on == On::Tune ? "Tune" : "text");
+            caseName = in.c_str();
+            r.mode(on == On::Text ? kCwu : kUsb);
+            simplexAt(r, 145500000);
+            st.setVfoBHz(k70);
+            spin(200);
+            if (on == On::Text) CHECK(st.sendCw("TTTTTTTTTT"));
+            else press(r, on == On::Mox ? Way::Mox : Way::Tune);
+            spin(230);
+            CHECK(on == On::Text ? st.cwKeyerBusy() : st.moxActive());
+            REFUSED("");
+            st.setSplitEnabled(true);                 // as the button does
+            st.setRptActive(true);
+            CHECK(st.splitEnabled() && st.rptActive());
+            CHECK(saved("tx/splitEnabled") && saved("tx/rptActive"));
+            REFUSED(kShiftText);
+            spin(120);
+            CHECK(!st.moxActive() && !lyra::wire::XmitBit && !st.tuneEnabled() && !st.cwKeyerBusy());
+            letGo(r, Way::Mox);
+            spin(kUpMs);
+            press(r, Way::Mox);
+            spin(120);
+            CHECK(!st.moxActive() && !lyra::wire::XmitBit);
+            REFUSED(kShiftText);
+            letGo(r, Way::Mox);
+            spin(60);
+            st.setVfoBHz(144900000);                  // inside 2 m
+            CHECK(st.rptActive());
+            REFUSED("");
+            press(r, Way::Mox);
+            spin(150);
+            CHECK(st.moxActive() && !paBit());
+            letGo(r, Way::Mox);
+            spin(kUpMs);
+        }
+        st.setXvtrSlots(nullptr);
+    }
+    Slots xv(r);
+    xv.all.setSlot(0, true, "2m low", 144e6, 145999999, 116e6, 0, false, false);
+    for (const bool paOff : {false, true}) {
+        xv.all.setSlot(2, true, "2m high", 146e6, 148e6, 117e6, 0, paOff, false);
+        for (const On on : {On::Mox, On::Tune, On::Key, On::Text}) {
+            static const char *const by[] = {"MOX", "Tune", "KEY jack", "text"};
+            const std::string in = name + ", " + by[int(on)] + (paOff ? ", PA off" : ", PA on");
+            caseName = in.c_str();
+            r.mode(on == On::Key || on == On::Text ? kCwu : kUsb);
+            simplexAt(r, 145500000);
+            st.setVfoBHz(146100000);
+            spin(200);
+            if (on == On::Mox) press(r, Way::Mox);
+            else if (on == On::Tune) press(r, Way::Tune);
+            else if (on == On::Key) r.radio.key(true);
+            else CHECK(st.sendCw("TTTTTTTTTT"));
+            spin(150);
+            CHECK(r.radio.rfDuring(80) > 0);
+            REFUSED("");
+            st.setSplitEnabled(true);                 // as the button does
+            st.setRptActive(true);
+            CHECK(!paBit());                          // at once
+            CHECK(st.splitEnabled() && st.rptActive());
+            CHECK(saved("tx/splitEnabled") && saved("tx/rptActive"));
+            REFUSED(kShiftText);
+            spin(120);
+            CHECK(!st.moxActive() && !lyra::wire::XmitBit && !st.tuneEnabled() && !st.cwKeyerBusy());
+            SAME(r.radio.rfDuring(400), 0);           // a key that is still down as well
+            REFUSED(kShiftText);
+            r.radio.key(false);
+            letGo(r, Way::Mox);
+            spin(kUpMs);
+            press(r, Way::Mox);                       // and the next one is refused for it
+            spin(120);
+            CHECK(!st.moxActive() && !lyra::wire::XmitBit && !paBit());
+            REFUSED(kShiftText);
+            letGo(r, Way::Mox);
+            spin(60);
+            st.setVfoBHz(144900000);                  // a shift that stays on the one
+            CHECK(st.rptActive());
+            REFUSED("");
+            press(r, Way::Mox);
+            spin(150);
+            CHECK(st.moxActive() && paBit());
+            letGo(r, Way::Mox);
+            spin(kUpMs);
+        }
+    }
+    st.setXvtrSlots(nullptr);
+}
+
+// The end of the link ends Tune, and gives the PA back for what is sent without it.  Tune
+// again at the same place goes through the transverter as before, which wants the PA off.
+static void tuneAgain(Rig &r, const std::string &name) {
+    auto &st = r.st;
+    const auto tune = [&] {                           // from just over the end, 600 Hz lower
+        press(r, Way::Tune);
+        spin(150);
+        CHECK(st.moxActive() && st.tuneEnabled());
+        SAME(sentHz(), 147999700 - 116000000);
+        CHECK(!paBit());
+        SAME(r.radio.rfDuring(200), 0);
+    };
+    for (const bool split : {false, true}) {
+        for (const bool lost : {true, false}) {
+            const std::string in = name + (split ? ", split" : ", simplex")
+                + (lost ? ", link lost" : ", disconnected");
+            caseName = in.c_str();
+            if (split) splitAt(r, k20, 148000300);
+            else simplexAt(r, 148000300);
+            spin(100);
+            CHECK(paBit());
+            tune();
+            if (lost) { r.radio.frames = false; spin(1000); }
+            reconnect(r);
+            CHECK(!st.moxActive() && !st.tuneEnabled());
+            CHECK(startRadioOf(st, [] { return true; }));
+            spin(300);
+            CHECK(paBit());
+            tune();                                   // the dial hasn't moved
+            letGo(r, Way::Tune);
+            spin(200);
+            CHECK(paBit());
+        }
+    }
+}
+static void xvtrReconnect(Rig &r) {
+    auto &st = r.st;
+    st.setOcAccessory(OcAccessory::Off);
+    r.mode(kUsb);
+    const std::string name = caseName;
+    {
+        lyra::ui::XvtrSlots shipped(&st, nullptr);    // nothing saved: Lyra's own examples
+        CHECK(shipped.slotEnabled(0) && shipped.slotEnabled(1) && shipped.slotEnabled(2));
+        tuneAgain(r, name + ", as shipped");
+        st.setXvtrSlots(nullptr);
+    }
+    Slots xv(r);
+    xv.two(true);
+    tuneAgain(r, name);
+    st.setXvtrSlots(nullptr);
+}
+
 // A straight key or a dash paddle on a line that always reads high: only its RF shows it.
 static void xvtrStuck(Rig &r) {
     auto &st = r.st;
@@ -6243,10 +6409,19 @@ QList<lyra::net::WebSocket *> &clientsOf(lyra::ui::TciServer &);
 void pruneOf(lyra::ui::TciServer &);
 template struct Clients<&lyra::ui::TciServer::clients_, &lyra::ui::TciServer::pruneDeadClients>;
 
+// What is written to a client's socket stays in it, with nobody to send it to.
+template <auto S, auto O> struct Written {
+    friend void keepsWhatItIsSent(lyra::net::TcpSocket &t) { t.*S = lyra::net::TcpSocket::State::Connected; }
+    friend QByteArray &writtenTo(lyra::net::TcpSocket &t) { return t.*O; }
+};
+void keepsWhatItIsSent(lyra::net::TcpSocket &);
+QByteArray &writtenTo(lyra::net::TcpSocket &);
+template struct Written<&lyra::net::TcpSocket::state_, &lyra::net::TcpSocket::out_>;
+
 // The server's own functions and its clients, and no socket: nothing listens.
 struct TciRig {
     lyra::ui::TciServer tci;
-    explicit TciRig(HL2Stream &st) : tci(nullptr, &st, nullptr, nullptr) {}
+    explicit TciRig(HL2Stream &st, lyra::ui::Prefs *pr = nullptr) : tci(pr, &st, nullptr, nullptr) {}
     lyra::net::WebSocket *joins() {
         auto *ws = new lyra::net::WebSocket(new lyra::net::TcpSocket, nullptr);
         ws->state_ = lyra::net::WebSocket::State::Connected;
@@ -6364,12 +6539,12 @@ static void tciGone(Rig &r) {
         CHECK(!st.moxActive());
         off();
 
-        title("Tune put on under the operator's MOX", told);
+        title("Tune asked for under the operator's MOX", told);
         ws = t.joins();
         st.requestMox(true);
         spin(200);
         t.says(ws, "tune:0,true;");
-        CHECK(st.tuneEnabled());
+        CHECK(!st.tuneEnabled());
         t.gone(ws, told);
         spin(200);
         CHECK(st.moxActive() && !st.tuneEnabled());
@@ -6451,6 +6626,162 @@ static void tciGone(Rig &r) {
         spin(200);
         CHECK(!st.moxActive());
         off();
+    }
+}
+
+// Tune from a client is a carrier in place of what is on the air, so it is let into its
+// own over and nobody else's.  Refused, the client is told that Tune is off.
+static void tciTune(Rig &r) {
+    auto &st = r.st;
+    st.setOcAccessory(OcAccessory::Off);
+    st.setCwHangDelayMs(0);
+    TciRig t(st);
+    auto *ws = t.joins(), *other = t.joins();
+    for (auto *c : {ws, other}) keepsWhatItIsSent(*c->tcp_);
+    const std::string name = caseName;
+    std::string in;
+    const auto title = [&](const char *what) { in = name + ", " + what; caseName = in.c_str(); };
+    const auto told = [](lyra::net::WebSocket *c, const char *line) { return writtenTo(*c->tcp_).contains(line); };
+    const auto forget = [&] { for (auto *c : {ws, other}) writtenTo(*c->tcp_).clear(); };
+    const auto off = [&] {
+        r.radio.key(false);
+        st.requestMox(false);
+        spin(200);
+        CHECK(!st.moxActive() && !st.tuneEnabled());
+    };
+    const auto refused = [&](int line, bool mox) {
+        forget();
+        t.says(ws, "tune:0,true;");
+        spin(100);
+        t.says(ws, "tune:0,false;");                  // which stops nobody else's either
+        spin(100);
+        ++checks;
+        if (!st.tuneEnabled() && st.moxActive() == mox && told(ws, "tune:0,false;")
+            && !told(ws, "tune:0,true;") && !told(other, "tune:0,"))
+            return;
+        std::printf("FAIL [%s] line %d  Tune %d, MOX %d, told off %d, on %d, the other %d\n", caseName, line,
+                    st.tuneEnabled(), st.moxActive(), told(ws, "tune:0,false;"), told(ws, "tune:0,true;"),
+                    told(other, "tune:0,"));
+        ++failures;
+    };
+
+    simplexAt(r, k20);                                // plain HF: no transverter is set
+    r.mode(kUsb);
+    title("in receive");
+    forget();
+    t.says(ws, "tune:0,true;");
+    spin(200);
+    CHECK(st.moxActive() && st.tuneEnabled());
+    CHECK(told(ws, "tune:0,true;") && !told(ws, "tune:0,false;"));
+    t.says(ws, "tune:0,false;");
+    spin(200);
+    CHECK(!st.moxActive() && !st.tuneEnabled());
+
+    title("its own TRX");
+    for (const char *key : {"trx:0,true;", "trx:0,true,tci;"}) {
+        t.says(ws, key);
+        spin(200);
+        forget();
+        t.says(ws, "tune:0,true;");
+        spin(100);
+        CHECK(st.moxActive() && st.tuneEnabled());
+        CHECK(told(ws, "tune:0,true;") && !told(ws, "tune:0,false;"));
+        off();
+    }
+
+    title("the operator's MOX");
+    st.requestMox(true);
+    spin(200);
+    refused(__LINE__, true);
+    CHECK(r.radio.rfDuring(200) > 0);
+    off();
+    title("the operator's MOX, on its way");
+    st.requestMox(true);
+    refused(__LINE__, true);
+    off();
+    title("the operator's MOX, just let go");
+    st.requestMox(true);
+    spin(200);
+    st.requestMox(false);
+    refused(__LINE__, false);
+    title("VOX");
+    st.requestMoxFromVox(true);
+    spin(200);
+    refused(__LINE__, true);
+    off();
+    title("another client's TRX");
+    t.says(other, "trx:0,true;");
+    spin(200);
+    refused(__LINE__, true);
+    off();
+    title("another client's, and it asked too");
+    t.says(other, "trx:0,true;");
+    spin(200);
+    t.says(ws, "trx:0,true;");
+    refused(__LINE__, true);
+    off();
+    title("the operator took over its own");
+    t.says(ws, "trx:0,true;");
+    spin(200);
+    st.requestMoxFromHwPtt(true);
+    refused(__LINE__, true);
+    off();
+
+    title("the KEY jack");
+    t.says(ws, "trx:0,true;");                        // called off before the radio had it
+    t.says(ws, "trx:0,false;");
+    spin(200);
+    r.mode(kCwu);
+    spin(100);
+    r.radio.key(true);
+    spin(300);
+    refused(__LINE__, false);
+    title("the KEY jack, between two words");
+    r.radio.key(true);
+    spin(300);
+    r.radio.key(false);
+    spin(600);
+    CHECK(!st.transmitting() && st.sending());
+    refused(__LINE__, false);
+    spin(2500);
+    title("the KEY jack, after the over");
+    t.says(ws, "tune:0,true;");
+    spin(200);
+    CHECK(st.moxActive() && st.tuneEnabled());
+    off();
+
+    title("a lock");
+    r.mode(kUsb);
+    st.setTxEnabled(false);
+    refused(__LINE__, false);
+    REFUSED("TX is off. Turn it on to transmit.");
+    st.setTxEnabled(true);
+
+    // At the low end of a transverter's band voice is in it and Tune is not.
+    title("the end of a slot, its own TRX");
+    {
+        Slots xv(r);
+        simplexAt(r, 144000000);
+        t.says(ws, "trx:0,true;");
+        spin(200);
+        CHECK(st.moxActive());
+        forget();
+        t.says(ws, "tune:0,true;");
+        spin(200);
+        CHECK(st.moxActive() && !st.tuneEnabled());   // voice goes on
+        CHECK(told(ws, "tune:0,false;"));
+        SAME(sentHz(), 28000000);
+        // The stream refuses it too, and stops: whoever asked has to know, or a MOX that
+        // follows would undo the stop.
+        CHECK(!st.setTuneEnabled(true));
+        spin(200);
+        CHECK(!st.moxActive() && !st.tuneEnabled());
+        SAME(r.radio.rfDuring(200), 0);
+        simplexAt(r, k2m);
+        CHECK(st.setTuneEnabled(true) && st.setTuneEnabled(true));
+        CHECK(!st.setTuneEnabled(false));
+        simplexAt(r, k20);
+        st.setXvtrSlots(nullptr);
     }
 }
 
@@ -6565,6 +6896,365 @@ static void cwWattsCap(Rig &r) {
     spin(1500);
     CHECK(acts > 0);
     CHECK(st.swrProtectReason().startsWith(QLatin1String("PWR")));
+}
+
+// The power readings follow an element slowly, so each one goes through what the cap
+// allows on its way up and down.  That is no carrier under the cap.  Over it the cap acts
+// within 700 ms of key-down time, the 200 ms after key-down that don't count included;
+// just under it, never.
+static void wattsEdges(Rig &r, int wpm) {
+    auto &st = r.st;
+    int acts = 0;
+    QObject::connect(&st, &HL2Stream::swrProtectCut, &st, [&] { ++acts; r.radio.fwdW = 2.5; });
+    st.setTxDriveLevel(255);
+    st.setFoldMinDrivePct(10);
+    st.setMaxOutputW(2.0);                            // 2.6 W is over it
+    st.setCapArmed(true);
+    r.mode(kCwu);
+    spin(100);
+    const std::string name = caseName;
+    for (const bool ditsOnly : {true, false}) {
+        for (const int slow : {0, 10, 20, 50}) {
+            const std::string in = name + (ditsOnly ? ", dits, " : ", text, ") + std::to_string(slow) + " ms";
+            caseName = in.c_str();
+            r.radio.ditsOnly = ditsOnly;
+            r.radio.slowMs = slow;
+            r.radio.fwdW = 5.0;
+            acts = 0;
+            const int before = r.radio.rfSamples;
+            const auto downMs = [&] { return (r.radio.rfSamples - before) * r.radio.cycleMs(); };
+            r.radio.keyByHand(wpm);
+            QElapsedTimer t; t.start();
+            while (!acts && downMs() < 1500 && t.elapsed() < 6000) spin(5);
+            std::printf("info: %s: %s after %.0f ms of key-down\n", caseName, acts ? "acted" : "nothing", downMs());
+            CHECK(acts == 1 && downMs() <= 700);
+            r.radio.fwdW = 2.5;                       // on with it, just under
+            acts = 0;
+            spin(2000);
+            SAME(acts, 0);
+            CHECK(r.radio.rfDuring(300) > 0);
+            r.radio.key(false);
+            spin(2700);
+        }
+    }
+    SAME(r.timeouts, 0);
+}
+
+// What clears it is a carrier back under the cap for as long as it takes to act: 200 ms
+// of key-down time, also in many short elements.  Less than that is an edge.
+static void wattsBack(Rig &r) {
+    auto &st = r.st;
+    int acts = 0;
+    QObject::connect(&st, &HL2Stream::swrProtectCut, &st, [&] { ++acts; });
+    st.setTxDriveLevel(255);
+    st.setFoldMinDrivePct(10);
+    st.setMaxOutputW(2.0);
+    st.setCapArmed(true);
+    r.mode(kCwu);
+    r.radio.ditsOnly = true;
+    r.radio.fwdW = 2.5;
+    spin(100);
+    const std::string name = caseName;
+    for (const bool dits : {false, true}) {
+        const std::string in = name + (dits ? ", dits" : ", key");
+        caseName = in.c_str();
+        const double times = dits ? 2.0 : 1.0;        // half of it is gaps
+        const auto at = [&](double w, double downMs) { r.radio.fwdW = w; r.radio.run(downMs * times); };
+        if (dits) r.radio.keyByHand(45); else r.radio.key(true);
+        spin(900);
+        acts = 0;
+        for (int i = 0; i < 6; ++i) { at(5.0, 120); at(2.5, 400); }
+        spin(100);
+        SAME(acts, 0);
+        for (int i = 0; i < 4; ++i) { at(5.0, 120); at(2.5, 50); }
+        spin(100);
+        CHECK(acts > 0);
+        r.radio.key(false);
+        spin(2700);
+    }
+}
+
+// A key that closes under voice MOX makes a full carrier, and dots are shorter than MOX's
+// own check needs.  The cap acts within the same 700 ms of key-down time, and SWR counts.
+static void moxDots(Rig &r) {
+    auto &st = r.st;
+    int acts = 0;
+    QObject::connect(&st, &HL2Stream::swrProtectCut, &st, [&] { ++acts; r.radio.fwdW = 2.5; });
+    st.setTxDriveLevel(255);
+    st.setFoldMinDrivePct(10);
+    st.setMaxOutputW(2.0);                            // 2.6 W is over it
+    st.setCapArmed(true);
+    r.radio.quiet = true;                             // nobody speaks: only the key is on the air
+    r.radio.ditsOnly = true;
+    const std::string name = caseName;
+    std::string in;
+    const auto keyUp = [&] { r.radio.key(false); r.radio.dash = false; };
+    for (const int mode : {kUsb, kDigu}) {
+        for (const bool ring : {false, true}) {
+            for (const int wpm : {12, 30, 45}) {      // at 45 a poll can meet a dit each time
+                in = name + (mode == kUsb ? ", USB" : ", DIGU") + (ring ? ", ring, " : ", tip, ")
+                    + std::to_string(wpm);
+                caseName = in.c_str();
+                r.mode(mode);
+                r.radio.ring = ring;
+                r.radio.fwdW = 5.0;
+                acts = 0;
+                st.requestMox(true);
+                spin(400);
+                CHECK(st.moxActive());
+                const int before = r.radio.rfSamples;
+                const auto downMs = [&] { return (r.radio.rfSamples - before) * r.radio.cycleMs(); };
+                r.radio.keyByHand(wpm);
+                QElapsedTimer t; t.start();
+                while (!acts && downMs() < 1500 && t.elapsed() < 6000) spin(5);
+                std::printf("info: %s: %s after %.0f ms of key-down\n", caseName, acts ? "acted" : "nothing", downMs());
+                CHECK(acts == 1 && downMs() <= 700);
+                CHECK(st.swrProtectReason() == QLatin1String("PWR 5.0 W"));
+                r.radio.fwdW = 2.5;                   // just under it goes on
+                acts = 0;
+                spin(1500);
+                SAME(acts, 0);
+                CHECK(st.moxActive() && r.radio.rfDuring(300) > 0);
+                keyUp();
+                st.requestMox(false);
+                spin(kUpMs + 200);
+            }
+        }
+    }
+    in = name + ", SWR";
+    caseName = in.c_str();
+    st.setCapArmed(false);
+    r.radio.ring = false;
+    r.radio.fwdW = Radio::kFwdW;
+    r.mode(kUsb);
+    r.radio.swr = 10.0;
+    st.requestMox(true);
+    spin(400);
+    CHECK(st.moxActive() && !tripped(r));
+    r.radio.keyByHand(25);
+    spin(2000);
+    CHECK(tripped(r) && !st.moxActive());
+    SAME(r.radio.rfDuring(1000), 0);                  // and the key is stopped with it
+    keyUp();
+    r.radio.swr = 1.2;
+    spin(2700);
+
+    // Voice alone, by the foot switch on that line: its peaks go over the cap as ever.
+    in = name + ", foot switch";
+    caseName = in.c_str();
+    st.setCapArmed(true);
+    r.radio.quiet = false;
+    st.setHwPttEnabled(true);
+    r.radio.fwdW = 1.5;
+    r.radio.foot = true;
+    spin(400);
+    CHECK(st.moxActive());
+    acts = 0;
+    for (int i = 0; i < 30; ++i) {
+        r.radio.fwdW = 5.0;
+        spin(20);
+        r.radio.fwdW = 1.5;
+        spin(60);
+    }
+    SAME(acts, 0);
+    CHECK(st.moxActive());
+    r.radio.foot = false;
+    spin(300);
+    st.setHwPttEnabled(false);
+}
+
+// Voice MOX at 0% drive with a key closed under it: raised, the slider would give the PA to
+// that key, for a full carrier.  The PA waits for the key; then MOX goes on with its power.
+static void zeroMoxKey(Rig &r) {
+    auto &st = r.st;
+    const std::string name = caseName;
+    std::string in;
+    const auto keyUp = [&] { r.radio.key(false); r.radio.dash = false; };
+    r.radio.ditsOnly = true;                          // a paddle without a gap that could be its end
+    enum class Key { Tip, Ring, Paddle };
+    for (const int mode : {kUsb, kDigu}) {
+        for (const Key key : {Key::Tip, Key::Ring, Key::Paddle}) {
+            static const char *const by[] = {", tip", ", ring", ", paddle"};
+            in = name + (mode == kUsb ? ", USB" : ", DIGU") + by[int(key)];
+            caseName = in.c_str();
+            r.mode(mode);
+            st.setTxDriveLevel(0);
+            st.requestMox(true);
+            spin(200);
+            CHECK(st.moxActive() && !paBit());
+            if (key == Key::Tip) r.radio.key(true);
+            else if (key == Key::Ring) r.radio.dash = true;
+            else r.radio.keyByHand(12);
+            spin(300);
+            st.setTxDriveLevel(kDrive);
+            CHECK(!paBit());                          // at once, and until it is up
+            SAME(r.radio.rfDuring(600), 0);
+            CHECK(st.moxActive() && !paBit());
+            REFUSED(kHeldText);
+            st.setTxDriveLevel(0);                    // down and up again is no way round it
+            st.setTxDriveLevel(kDrive);
+            CHECK(!paBit());
+            keyUp();
+            spin(kUpMs);
+            CHECK(st.moxActive() && paBit());
+            CHECK(r.radio.rfDuring(200) > 0);
+            REFUSED("");
+            st.requestMox(false);
+            spin(200);
+            CHECK(!st.moxActive() && paBit());
+        }
+    }
+    // Tune has a drive of its own, and the PA with it: the slider takes nothing away.
+    in = name + ", Tune";
+    caseName = in.c_str();
+    r.mode(kUsb);
+    st.setTxDriveLevel(0);
+    st.setTuneDriveOverride(64);
+    st.setTuneEnabled(true);
+    st.requestMox(true);
+    spin(200);
+    r.radio.key(true);
+    spin(300);
+    CHECK(st.moxActive() && paBit());
+    st.setTxDriveLevel(kDrive);
+    CHECK(paBit());
+    spin(100);
+    CHECK(st.moxActive() && paBit());
+    r.radio.key(false);
+    st.requestMox(false);
+    spin(kUpMs);
+    st.setTuneDriveOverride(-1);
+    CHECK(paBit());
+}
+
+// Tune has a drive of its own at 0% too, and would bring the PA to a key that is closed then,
+// in receive or under a MOX.  It waits for the key, and that MOX goes on as it was.
+static void zeroMoxTune(Rig &r) {
+    using lyra::engine::TxController;
+    auto &st = r.st;
+    TxController tx(&st);
+    tx.setLive(true);
+    TciRig t(st);
+    auto *ws = t.joins();
+    const std::string name = caseName;
+    std::string in;
+    r.radio.ditsOnly = true;                          // a paddle without a gap that could be its end
+    st.setTxDriveLevel(0);
+    st.setTuneDriveOverride(64);
+    // The console's Tune ends a MOX that is up, so there it can only come before that.
+    struct Ask { const char *what; std::function<void()> mox, tune; };
+    const Ask ways[] = {
+        {"console", [&] { st.requestMox(true); }, [&] { tx.press(TxController::Press::Tune); }},
+        {"TCI", [&] { t.says(ws, "trx:0,true;"); }, [&] { t.says(ws, "tune:0,true;"); }},
+        {"itself", [&] { st.requestMox(true); }, [&] { CHECK(!st.setTuneEnabled(true)); }}};
+    for (const int mode : {kUsb, kDigu}) {
+        for (const char *key : {"tip", "ring", "paddle"}) {
+            for (const Ask &by : ways) {
+                const bool early = *by.what == 'c';
+                in = name + (mode == kUsb ? ", USB, " : ", DIGU, ") + key + ", " + by.what;
+                caseName = in.c_str();
+                r.mode(mode);
+                if (!early) {
+                    by.mox();
+                    spin(200);
+                    CHECK(st.moxActive() && !paBit());
+                }
+                if (*key == 't') r.radio.key(true);
+                else if (*key == 'r') r.radio.dash = true;
+                else r.radio.keyByHand(12);
+                spin(300);
+                if (early) by.mox();
+                by.tune();
+                CHECK(!st.tuneEnabled() && !paBit());
+                REFUSED(kHeldText);
+                SAME(r.radio.rfDuring(600), 0);
+                CHECK(st.moxActive() && !st.tuneEnabled() && !paBit());
+                REFUSED(kHeldText);                   // for as long as it is so
+                r.radio.key(false);
+                r.radio.dash = false;
+                spin(kUpMs);
+                REFUSED("");
+                CHECK(st.moxActive() && !paBit());
+                CHECK(st.setTuneEnabled(true));       // pressed again
+                CHECK(paBit() && r.radio.rfDuring(200) > 0);
+                st.requestMox(false);
+                spin(200);
+                CHECK(!st.moxActive() && !st.tuneEnabled() && !paBit());
+            }
+        }
+    }
+    // From receive, where Tune brings its own MOX.  With the key up it goes out as ever.
+    st.setHwPttEnabled(false);
+    for (const int mode : {kUsb, kDigu}) {
+        for (const char *key : {"tip", "ring", "paddle"}) {
+            for (const Ask &by : {ways[0], ways[1]}) {
+                in = name + (mode == kUsb ? ", USB, " : ", DIGU, ") + key + ", from receive, " + by.what;
+                caseName = in.c_str();
+                r.mode(mode);
+                if (*key == 't') r.radio.key(true);
+                else if (*key == 'r') r.radio.dash = true;
+                else r.radio.keyByHand(12);
+                spin(300);
+                by.tune();
+                CHECK(!st.tuneEnabled() && !st.moxRequested() && !paBit());
+                REFUSED(kHeldText);
+                SAME(r.radio.rfDuring(600), 0);
+                CHECK(!st.moxActive() && !st.tuneEnabled() && !paBit());
+                REFUSED(kHeldText);
+                r.radio.key(false);
+                r.radio.dash = false;
+                spin(kUpMs);
+                REFUSED("");
+                by.tune();
+                spin(200);
+                REFUSED("");
+                CHECK(st.moxActive() && st.tuneEnabled() && paBit());
+                SAME(st.driveInUseRaw(), 64);         // Tune's own
+                CHECK(st.txWireDriveByte() > 0 && r.radio.rfDuring(200) > 0);
+                st.requestMox(false);
+                spin(200);
+                CHECK(!st.moxActive() && !st.tuneEnabled() && !paBit());
+            }
+        }
+    }
+    // A foot switch that is still down after its MOX was ended is on the same line, and no key.
+    st.setHwPttEnabled(true);
+    for (const Ask &by : {ways[0], ways[1]}) {
+        in = name + ", foot switch, from receive, " + by.what;
+        caseName = in.c_str();
+        r.mode(kUsb);
+        r.radio.foot = true;
+        spin(300);
+        CHECK(st.moxActive() && !paBit());
+        st.requestMox(false);
+        spin(300);
+        CHECK(!st.moxActive() && !paBit());
+        by.tune();
+        spin(200);
+        REFUSED("");
+        CHECK(st.moxActive() && st.tuneEnabled() && paBit());
+        st.requestMox(false);
+        r.radio.foot = false;
+        spin(300);
+        CHECK(!st.moxActive() && !st.tuneEnabled());
+    }
+    // And that of a MOX that is up.
+    in = name + ", foot switch";
+    caseName = in.c_str();
+    r.mode(kUsb);
+    r.radio.foot = true;
+    spin(300);
+    CHECK(st.moxActive() && !paBit());
+    CHECK(st.setTuneEnabled(true));
+    REFUSED("");
+    CHECK(st.tuneEnabled() && paBit());
+    r.radio.foot = false;
+    st.requestMox(false);
+    spin(300);
+    CHECK(!st.moxActive() && !st.tuneEnabled());
+    st.setHwPttEnabled(false);
+    st.setTuneDriveOverride(-1);
+    st.setTxDriveLevel(kDrive);
 }
 
 // SWR protection switched off in the middle of a transmission takes nothing else along.
@@ -6736,7 +7426,7 @@ static void bandDrive(Rig &r, const std::string &how) {
     spin(2600);
     are(__LINE__, 90, 20);
 
-    // MOX right after it has it already.
+    // MOX right after it goes out with the drive that shows, and the band's comes after that.
     start();
     st.setRx1FreqHz(k15);
     are(__LINE__, 90, 20);
@@ -6751,13 +7441,432 @@ static void bandDrive(Rig &r, const std::string &how) {
         spin(500);                                    // still in the pause of the CW over
         are(__LINE__, 90, 20);
     }
+    const int shown = st.txDriveLevel(), shownTune = pr.tuneDrivePct();
     st.requestMox(true);
-    are(__LINE__, 200, 35);
+    are(__LINE__, shown, shownTune);
     spin(200);
     CHECK(st.moxActive());
-    are(__LINE__, 200, 35);
+    are(__LINE__, shown, shownTune);
     st.requestMox(false);
+    spin(300);
+    are(__LINE__, 200, 35);
+}
+
+// In split the band changes in a word gap of a hand-keyed over, where nothing is on the air
+// just now.  The over goes on, or a press ends the gap: the drive that shows is what goes
+// out, and the band's comes once, in receive.
+static void driveInGap(Rig &r) {
+    auto &st = r.st;
+    st.setOcAccessory(OcAccessory::Off);
+    st.setCwHangDelayMs(0);
+    constexpr quint32 k15 = 21030000;
+    lyra::ui::Prefs pr;
+    lyra::ui::BandMemory bm(&pr, &st);
+    st.setTxDriveLevel(60);
+    pr.setTuneDrivePct(20);
+    st.setRx1FreqHz(k15);
+    st.setTxDriveLevel(200);
+    pr.setTuneDrivePct(70);
+    st.setRx1FreqHz(k20);
+    splitAt(r, k20, k20 + 5000);
+    int changes = 0;
+    QObject::connect(&st, &HL2Stream::txDriveLevelChanged, &st, [&] { ++changes; });
+    const auto are = [&](int line, int drive, int tune) {
+        ++checks;
+        if (st.txDriveLevel() == drive && pr.tuneDrivePct() == tune) return;
+        std::printf("FAIL [%s] line %d  drive %d, Tune's %d; want %d, %d\n", caseName, line,
+                    st.txDriveLevel(), pr.tuneDrivePct(), drive, tune);
+        ++failures;
+    };
+    const auto word = [&] {                           // and into the gap after it
+        r.radio.key(true);
+        CHECK(r.radio.rfDuring(300) > 0);
+        r.radio.key(false);
+        spin(600);
+        CHECK(!st.transmitting() && st.sending());
+    };
+    const std::string name = caseName;
+    r.mode(kCwu);
+    spin(100);
+
+    word();
+    st.setRx1FreqHz(k15);
+    are(__LINE__, 60, 20);
     spin(200);
+    are(__LINE__, 60, 20);
+    word();                                           // the over goes on
+    are(__LINE__, 60, 20);
+    spin(600);
+    are(__LINE__, 60, 20);
+    SAME(changes, 0);
+    spin(2000);
+    are(__LINE__, 200, 70);
+    SAME(changes, 1);
+
+    for (const Way way : {Way::Mox, Way::Tune}) {
+        const std::string in = name + ", " + nameOf(way);
+        caseName = in.c_str();
+        st.setRx1FreqHz(k20);                         // in receive at once
+        are(__LINE__, 60, 20);
+        word();
+        st.setRx1FreqHz(k15);
+        changes = 0;
+        const int byte = st.txWireDriveByte();
+        press(r, way);
+        are(__LINE__, 60, 20);
+        SAME(st.txWireDriveByte(), byte);
+        spin(300);
+        CHECK(st.moxActive());
+        are(__LINE__, 60, 20);
+        SAME(st.txWireDriveByte(), byte);
+        SAME(changes, 0);
+        letGo(r, way);
+        spin(300);
+        are(__LINE__, 200, 70);
+        SAME(changes, 1);
+    }
+}
+
+// Where VFO A transmits, the band's drive comes with it: into the pause of a CW over too, or
+// the next press would send the old band's power into the new one.  Only a carrier that is
+// up keeps its drive.
+static void driveSimplex(Rig &r) {
+    auto &st = r.st;
+    st.setOcAccessory(OcAccessory::Off);
+    st.setCwHangDelayMs(0);
+    constexpr quint32 k15 = 21030000;
+    lyra::ui::Prefs pr;
+    lyra::ui::BandMemory bm(&pr, &st);
+    st.setTxDriveLevel(200);
+    pr.setTuneDrivePct(70);
+    st.setRx1FreqHz(k15);
+    st.setTxDriveLevel(60);
+    pr.setTuneDrivePct(20);
+    simplexAt(r, k20);
+    const std::string name = caseName;
+    std::string in;
+    for (const quint32 to : {k15, k17}) {             // 17 m, never used, gets 0%
+        const int want = to == k15 ? 60 : 0;
+        for (const char *by : {"MOX", "Tune", "KEY jack", "text"}) {
+            in = name + (want ? ", low, " : ", never used, ") + by;
+            caseName = in.c_str();
+            const std::string how = by;
+            r.mode(kCwu);
+            st.setRx1FreqHz(k20);
+            SAME(st.txDriveLevel(), 200);
+            spin(100);
+            const int high = st.txWireDriveByte();
+            r.radio.key(true);
+            CHECK(r.radio.rfDuring(300) > 0);
+            r.radio.key(false);
+            spin(900);                                // the display is back in receive
+            CHECK(!st.transmitting() && st.sending());
+            st.setRx1FreqHz(to);
+            SAME(st.txFreqHz(), to);
+            SAME(st.txDriveLevel(), want);
+            SAME(pr.tuneDrivePct(), to == k15 ? 20 : 70);   // Tune's has no 0% of its own
+            const int byte = st.txWireDriveByte();
+            CHECK(byte < high);
+            const int before = r.radio.rfSamples;
+            if (how == "MOX") press(r, Way::Mox);
+            else if (how == "Tune") press(r, Way::Tune);
+            else if (how == "text") sendText(r, 25);
+            else r.radio.key(true);
+            int wrong = 0;
+            for (int i = 0; i < 40; ++i) {
+                if (st.txDriveLevel() != want || st.txWireDriveByte() != byte) ++wrong;
+                spin(10);
+            }
+            SAME(wrong, 0);
+            if (!want) SAME(r.radio.rfSamples - before, 0);
+            else if (how == "MOX" || how == "Tune") CHECK(st.moxActive());   // no carrier of its own in CW
+            else CHECK(r.radio.rfSamples > before);
+            r.radio.key(false);
+            letGo(r, Way::Mox);
+            spin(2600);
+            SAME(st.txDriveLevel(), want);
+        }
+    }
+
+    // The KEY jack in USB, where nothing refuses the jump under it.
+    in = name + ", under a key";
+    caseName = in.c_str();
+    r.mode(kUsb);
+    st.setRx1FreqHz(k20);
+    r.radio.key(true);
+    CHECK(r.radio.rfDuring(300) > 0);
+    st.setRx1FreqHz(k15);
+    SAME(st.txFreqHz(), k15);
+    CHECK(r.radio.rfDuring(300) > 0);
+    SAME(st.txDriveLevel(), 200);
+    r.radio.key(false);
+    spin(kUpMs);                                      // and not the 2 s of an over
+    SAME(st.txDriveLevel(), 60);
+    CHECK(st.sending());
+    spin(2600);
+
+    // MOX that is asked for but not up yet comes up with the new one.
+    in = name + ", before MOX is up";
+    caseName = in.c_str();
+    st.setRx1FreqHz(k20);
+    SAME(st.txDriveLevel(), 200);
+    st.requestMox(true);
+    CHECK(!lyra::wire::XmitBit);
+    st.setRx1FreqHz(k15);
+    SAME(st.txDriveLevel(), 60);
+    spin(200);
+    CHECK(st.moxActive());
+    SAME(st.txDriveLevel(), 60);
+    st.requestMox(false);
+    spin(300);
+}
+
+// Split, the shift or VFO B changes while a band's drive waits, and with it the band that
+// transmits.  The drive that shows was for the band before that: the next carrier has the
+// new one.
+static void driveSplitMoves(Rig &r) {
+    auto &st = r.st;
+    st.setOcAccessory(OcAccessory::Off);
+    st.setCwHangDelayMs(0);
+    constexpr quint32 k15 = 21030000;
+    lyra::ui::Prefs pr;
+    lyra::ui::BandMemory bm(&pr, &st);
+    st.setTxDriveLevel(200);
+    st.setRx1FreqHz(k15);
+    st.setTxDriveLevel(60);
+    const std::string name = caseName;
+    std::string in;
+    const auto begin = [&](const char *what, int mode, quint32 b) {
+        in = name + ", " + what;
+        caseName = in.c_str();
+        r.mode(mode);
+        splitAt(r, k20, b);
+        SAME(st.txDriveLevel(), 200);
+        spin(100);
+    };
+    const auto pause = [&] {                          // of a hand-keyed over
+        r.radio.key(true);
+        CHECK(r.radio.rfDuring(300) > 0);
+        r.radio.key(false);
+        spin(900);
+        CHECK(!st.transmitting() && st.sending());
+    };
+    // Now, at the press and through MOX; then in receive.
+    const auto are = [&](int now, int then) {
+        SAME(st.txDriveLevel(), now);
+        press(r, Way::Mox);
+        SAME(st.txDriveLevel(), now);
+        spin(200);
+        CHECK(st.moxActive());
+        SAME(st.txDriveLevel(), now);
+        letGo(r, Way::Mox);
+        spin(300);
+        SAME(st.txDriveLevel(), then);
+    };
+    struct Move { const char *what; std::function<void()> now; };
+    for (const Move &m : {Move{"split off", [&] { st.setSplitEnabled(false); }},
+                          Move{"repeater shift", [&] { st.setRptActive(true); }},
+                          Move{"VFO B follows", [&] { st.setVfoBHz(k15 + 5000); }}}) {
+        begin(m.what, kCwu, k20 + 5000);
+        pause();
+        st.setRx1FreqHz(k15);
+        SAME(st.txDriveLevel(), 200);                 // so far only receive has moved
+        m.now();
+        are(60, 60);
+    }
+    // As the console swaps: VFO B first.  15 m transmits then, and 20 m shows.
+    begin("swapped", kCwu, k20 + 5000);
+    pause();
+    st.setRx1FreqHz(k15);
+    SAME(st.txDriveLevel(), 200);
+    st.setVfoBHz(k15);
+    st.setRx1FreqHz(k20);
+    are(60, 200);
+    // With nothing waiting: 20 m transmits after it, with its drive.
+    begin("swap alone", kCwu, k15);
+    pause();
+    st.setVfoBHz(k20);
+    st.setRx1FreqHz(k15);
+    are(200, 60);
+
+    begin("split off under a key", kCwu, k20 + 5000);
+    r.radio.key(true);
+    CHECK(r.radio.rfDuring(300) > 0);
+    st.setRx1FreqHz(k15);
+    st.setSplitEnabled(false);
+    CHECK(!st.splitEnabled() && r.radio.rfDuring(300) > 0);
+    SAME(st.txDriveLevel(), 200);
+    r.radio.key(false);
+    spin(kUpMs);
+    CHECK(st.sending());
+    SAME(st.txDriveLevel(), 60);
+    spin(2600);
+
+    // And under MOX, pressed again at any moment on its way down.
+    for (const int at : {2, 8, 14, 18, 22, 26, 30, 40}) {
+        const std::string what = "split off under MOX, again after " + std::to_string(at);
+        begin(what.c_str(), kUsb, k20 + 5000);
+        st.requestMox(true);
+        spin(200);
+        CHECK(st.moxActive());
+        st.setRx1FreqHz(k15);
+        st.setSplitEnabled(false);
+        SAME(st.txDriveLevel(), 200);
+        st.requestMox(false);
+        bool again = false, down = false, wrong = false;
+        QElapsedTimer t; t.start();
+        while (t.elapsed() < 200) {
+            QCoreApplication::processEvents();
+            if (!lyra::wire::XmitBit) down = true;
+            else if (down && st.txDriveLevel() != 60) wrong = true;
+            if (!again && t.elapsed() >= at) { again = true; st.requestMox(true); }
+        }
+        CHECK(!wrong && st.moxActive());
+        SAME(st.txDriveLevel(), down ? 60 : 200);     // or it was one carrier all along
+        st.requestMox(false);
+        spin(300);
+        SAME(st.txDriveLevel(), 60);
+    }
+}
+
+// What the operator sets while a band's drive waits counts instead of it, also when it is
+// the value that shows already: only the setting says that it is wanted.  From TCI that value
+// says nothing, as programs repeat what they see.  A different one counts there too.
+static void driveSetAgain(Rig &r) {
+    auto &st = r.st;
+    st.setOcAccessory(OcAccessory::Off);
+    constexpr quint32 k15 = 21030000;
+    lyra::ui::Prefs pr;
+    lyra::ui::BandMemory bm(&pr, &st);
+    TciRig t(st, &pr);
+    auto *ws = t.joins();
+    r.mode(kUsb);
+    st.setTxDriveLevel(51);                           // 20%
+    pr.setTuneDrivePct(20);
+    splitAt(r, k20, k20 + 5000);
+    const std::string name = caseName;
+    struct Set { const char *what; std::function<void()> now; int drive, tune; };
+    for (const Set &s : {Set{"nothing", [] {}, 200, 70},
+                         Set{"TCI repeats", [&] { t.says(ws, "drive:0,20;"); }, 200, 70},
+                         Set{"TCI repeats Tune's", [&] { t.says(ws, "tune_drive:0,20;"); }, 200, 70},
+                         Set{"TCI drive", [&] { t.says(ws, "drive:0,40;"); }, 102, 70},
+                         Set{"TCI Tune drive", [&] { t.says(ws, "tune_drive:0,30;"); }, 200, 30},
+                         Set{"the slider", [&] { st.setTxDriveLevel(51); }, 51, 70},
+                         Set{"Tune's slider", [&] { pr.setTuneDrivePct(20); }, 200, 20}}) {
+        const std::string in = name + ", " + s.what;
+        caseName = in.c_str();
+        st.setRx1FreqHz(k15);
+        st.setTxDriveLevel(200);
+        pr.setTuneDrivePct(70);
+        st.setRx1FreqHz(k20);
+        SAME(st.txDriveLevel(), 51);
+        SAME(pr.tuneDrivePct(), 20);
+        st.requestMox(true);
+        spin(200);
+        CHECK(st.moxActive());
+        st.setRx1FreqHz(k15);
+        s.now();
+        SAME(st.txDriveLevel(), s.drive == 200 ? 51 : s.drive);   // what is set shows at once
+        SAME(pr.tuneDrivePct(), s.tune == 70 ? 20 : s.tune);
+        st.requestMox(false);
+        spin(300);
+        SAME(st.txDriveLevel(), s.drive);
+        SAME(pr.tuneDrivePct(), s.tune);
+        st.setRx1FreqHz(k20);
+        SAME(st.txDriveLevel(), 51);
+        SAME(pr.tuneDrivePct(), 20);
+        st.setRx1FreqHz(k15);                         // and it is what the band has now
+        SAME(st.txDriveLevel(), s.drive);
+        SAME(pr.tuneDrivePct(), s.tune);
+        st.setRx1FreqHz(k20);
+    }
+
+    // A band never used gets 0%, whatever a program repeats: also a level that is no whole
+    // percent, and one that the limit holds below what it asks for.  Nothing is saved there.
+    const auto saved = [](const char *key) {
+        return QSettings().contains(lyra::rig::scope::rigKey(QStringLiteral("band_mem/") + QLatin1String(key)));
+    };
+    CHECK(saved("20m/txDrive") && saved("20m/tuneDrive"));
+    struct Repeat { const char *what; int raw, max; const char *says; };
+    for (const Repeat &p : {Repeat{"20%", 51, 100, "drive:0,20;"},
+                            Repeat{"19.6%", 50, 100, "drive:0,20;"},
+                            Repeat{"at the limit", 128, 50, "drive:0,100;"}}) {
+        const std::string in = name + ", never used, " + p.what;
+        caseName = in.c_str();
+        splitAt(r, k20, k20 + 5000);
+        st.setMaxDrivePct(p.max);
+        st.setTxDriveLevel(p.raw);
+        SAME(st.txDriveLevel(), p.raw);
+        st.requestMox(true);
+        spin(200);
+        CHECK(st.moxActive());
+        st.setRx1FreqHz(k17);
+        t.says(ws, p.says);
+        t.says(ws, "tune_drive:0,20;");
+        SAME(st.txDriveLevel(), p.raw);
+        CHECK(!saved("17m/txDrive") && !saved("17m/tuneDrive"));
+        st.requestMox(false);
+        spin(300);
+        SAME(st.txDriveLevel(), 0);
+        st.setSplitEnabled(false);
+        st.requestMox(true);                          // on 17 m now
+        spin(200);
+        CHECK(st.moxActive());
+        SAME(st.txDriveLevel(), 0);
+        SAME(st.txWireDriveByte(), 0);
+        st.requestMox(false);
+        spin(300);
+        CHECK(!saved("17m/txDrive") && !saved("17m/tuneDrive"));
+        st.setRx1FreqHz(k20);
+        st.setMaxDrivePct(100);
+    }
+}
+
+// What shows during a fold is the fold's.  A TCI program that sets just that wants to stay
+// there, and the end of the fold must not bring back the higher drive from before it.
+static void driveSetFolded(Rig &r) {
+    auto &st = r.st;
+    int acts = 0;
+    QObject::connect(&st, &HL2Stream::swrProtectCut, &st, [&] {
+        ++acts;
+        r.radio.swr = 1.2;                            // one step is enough
+        r.radio.fwdW = 2.5;
+    });
+    st.setFoldMinDrivePct(10);
+    st.setSwrProtectAction(1);
+    st.setMaxOutputW(2.0);                            // 2.6 W is over it
+    TciRig t(st);
+    auto *ws = t.joins();
+    r.mode(kUsb);
+    const std::string name = caseName;
+    for (const bool watts : {false, true}) {
+        for (const bool set : {false, true}) {
+            const std::string in = name + (watts ? ", watts" : ", SWR") + (set ? ", set" : ", not set");
+            caseName = in.c_str();
+            st.setCapArmed(watts);
+            st.setTxDriveLevel(200);
+            acts = 0;
+            r.radio.swr = watts ? 1.2 : 10.0;
+            r.radio.fwdW = watts ? 5.0 : Radio::kFwdW;
+            st.requestMox(true);
+            spin(1500);
+            SAME(acts, 1);
+            CHECK(st.moxActive() && st.txDriveLevel() < 200);
+            const int pct = qRound(st.txDriveLevel() * 100.0 / 255.0);
+            if (set) t.says(ws, ("drive:0," + std::to_string(pct) + ";").c_str());
+            spin(100);
+            st.requestMox(false);
+            spin(300);
+            st.requestMox(true);
+            spin(200);
+            CHECK(st.moxActive());
+            SAME(st.txDriveLevel(), set ? qRound(pct * 255.0 / 100.0) : 200);
+            st.requestMox(false);
+            spin(300);
+            SAME(acts, 1);
+        }
+    }
+    st.setCapArmed(false);
 }
 
 // Tune, 2-Tone or noise let go before the wire has MOX: the next MOX is a plain one.
@@ -6787,12 +7896,12 @@ static void quickRelease(Rig &r) {
     plain(__LINE__);
     CHECK(!st.moxActive());
 
-    struct Way { const char *name; void (HL2Stream::*arm)(bool); bool (HL2Stream::*is)() const; };
+    struct Way { const char *name; std::function<void(HL2Stream &, bool)> arm; bool (HL2Stream::*is)() const; };
     for (const Way &w : {Way{"quick-release, Tune", &HL2Stream::setTuneEnabled, &HL2Stream::tuneEnabled},
                          Way{"quick-release, 2-Tone", &HL2Stream::setTwoToneEnabled, &HL2Stream::twoToneEnabled},
                          Way{"quick-release, noise", &HL2Stream::setNoiseEnabled, &HL2Stream::noiseEnabled}}) {
         caseName = w.name;
-        (st.*w.arm)(true);
+        w.arm(st, true);
         st.requestMox(true);
         spin(3);
         st.requestMox(false);
@@ -6801,13 +7910,13 @@ static void quickRelease(Rig &r) {
         CHECK(!st.moxActive() && !lyra::wire::XmitBit);
         plain(__LINE__);
         // MOX again before that delay is over is a plain one too.
-        (st.*w.arm)(true);
+        w.arm(st, true);
         st.requestMox(true);
         spin(3);
         st.requestMox(false);
         plain(__LINE__);
         // A lock does the same as letting go.
-        (st.*w.arm)(true);
+        w.arm(st, true);
         st.requestMox(true);
         spin(3);
         st.setTxEnabled(false);
@@ -6815,7 +7924,7 @@ static void quickRelease(Rig &r) {
         st.setTxEnabled(true);
         plain(__LINE__);
         // Armed and keyed as always: it stays for the whole of it, and goes with it.
-        (st.*w.arm)(true);
+        w.arm(st, true);
         spin(50);
         CHECK((st.*w.is)());
         st.requestMox(false);                         // nothing was keyed
@@ -6827,6 +7936,102 @@ static void quickRelease(Rig &r) {
         spin(200);
         CHECK(!st.moxActive() && !armed());
     }
+}
+
+// Text sent right after a tune: the first sample that keys is on the new frequency, wherever
+// the round robin of the commands is.  The real EP2 writer, a datagram at a time; the radio
+// takes each USB frame of it in order, the command and then its 63 samples.
+static void tuneText(Rig &r) {
+    using namespace lyra::wire;
+    auto &st = r.st;
+    static double lr[1440], iq[1440];
+    static char out[1440];
+    static eer peer{};
+    prn->outLRbufp = lr;
+    prn->outIQbufp = iq;
+    prn->OutBufp = out;
+    pcm->xmtr[0].peer = &peer;
+    for (HANDLE &h : prn->hsendEventHandles) h = ::CreateSemaphore(nullptr, 0, 1, nullptr);
+    for (HANDLE &h : prn->hobbuffsRun) if (!h) h = ::CreateSemaphore(nullptr, 0, 1, nullptr);
+
+    int hz = 0, drive = 0, keyHz = 0, late = 0, lateDrive = 0;
+    bool pa = false, keyed = false;
+    wireOut = [&](const std::uint8_t *p) {
+        io_keep_running = 0;                          // the writer's thread ends with this one
+        for (int half = 0; half < 2; ++half, p += 512) {
+            const int address = (p[3] >> 1) & 0x3f;
+            if (address == 0x01) hz = p[4] << 24 | p[5] << 16 | p[6] << 8 | p[7];
+            if (address == 0x09) { drive = p[4]; pa = (p[5] & 0x08) != 0; }
+            for (int i = 0; i < 63; ++i) {
+                if (!(p[8 + 8 * i + 5] & 1)) continue;
+                if (!std::exchange(keyed, true)) { keyHz = hz; CHECK(pa); }
+                late += hz != sentHz();
+                lateDrive += drive != prn->tx[0].drive_level;
+            }
+        }
+    };
+    const auto datagrams = [](int n) {
+        while (n--) {
+            for (HANDLE h : prn->hsendEventHandles) ::ReleaseSemaphore(h, 1, nullptr);
+            io_keep_running = 1;
+            sendProtocol1Samples(nullptr);
+        }
+    };
+
+    r.radio.tick.stop();                              // no RF seen: it would refuse the next band change
+    r.mode(kCwu);
+    st.setOcAccessory(OcAccessory::Off);              // another band with no filter to wait for
+    st.setCwKeyerSpeedWpm(5);
+    st.setXitOffsetHz(900);
+    st.setVfoBHz(14052000);
+    const std::string name = caseName;
+    struct Way { const char *what; std::function<void()> act; bool tunes = true, drives = false; };
+    int worst = 0, worstDrive = 0;
+    for (const Way &w : {Way{"VFO A", [&] { st.setRx1FreqHz(14052000); }},
+                         Way{"another band", [&] { st.setRx1FreqHz(k40); }},
+                         Way{"split on", [&] { st.setSplitEnabled(true); }},
+                         Way{"XIT on", [&] { st.setXitEnabled(true); }},
+                         Way{"CW pitch", [&] { st.setCwPitchHz(500); }},
+                         Way{"CWL", [&] { r.mode(3); }},
+                         Way{"drive", [&] { st.setTxDriveLevel(20); }, false, true},
+                         Way{"VFO A and drive", [&] { st.setRx1FreqHz(k40); st.setTxDriveLevel(20); }, true, true}}) {
+        const std::string in = name + ", " + w.what;
+        caseName = in.c_str();
+        for (int step = 0; step < 19; ++step) {       // an odd round: both halves at every place
+            r.mode(kCwu);
+            st.setXitEnabled(false);
+            st.setCwPitchHz(700);
+            st.setTxDriveLevel(kDrive);
+            simplexAt(r, k20);
+            spin(5);
+            restart_control_frames();
+            keyed = false;
+            datagrams(40 + step);
+            const int hzWas = sentHz(), driveWas = prn->tx[0].drive_level;
+            CHECK(!keyed && hz == hzWas && drive == driveWas && pa);
+            keyHz = late = lateDrive = 0;
+
+            w.act();
+            CHECK(st.sendCw("T"));
+            QElapsedTimer t; t.start();
+            while (!prn->tx[0].cwx && t.elapsed() < 2000) std::this_thread::yield();
+            CHECK((sentHz() != hzWas) == w.tunes);
+            CHECK((prn->tx[0].drive_level != driveWas) == w.drives);
+            datagrams(12);
+            CHECK(keyed && prn->tx[0].cwx);           // all of them within that one element
+            SAME(keyHz, sentHz());
+            SAME(late, 0);
+            CHECK(lateDrive <= (w.tunes ? 63 : 0));   // behind the frequency in one datagram
+            worst = std::max(worst, late);
+            worstDrive = std::max(worstDrive, lateDrive);
+            st.abortCw();
+            while (st.cwKeyerBusy()) spin(1);
+        }
+    }
+    caseName = "tune-text";
+    std::printf("info: behind the key, the frequency up to %.1f ms, the drive up to %.1f ms\n",
+                worst / 48.0, worstDrive / 48.0);
+    SAME(r.timeouts, 0);
 }
 
 int main(int argc, char **argv) {
@@ -7042,16 +8247,33 @@ int main(int argc, char **argv) {
     else if (c == "xvtr-changes-text") xvtrChanges(r, On::Text);
     else if (c == "xvtr-moves") xvtrMoves(r);
     else if (c == "xvtr-ways") xvtrWays(r);
+    else if (c == "xvtr-reconnect") xvtrReconnect(r);
+    else if (c == "xvtr-repeater") xvtrRepeater(r);
     else if (c == "stuck-xvtr") xvtrStuck(r);
     else if (c == "tci-gone") tciGone(r);
+    else if (c == "tci-tune") tciTune(r);
     else if (c == "zero-any-mode") zeroAnyMode(r);
     else if (c == "cap-any-mode") capAnyMode(r);
     else if (c == "key-line-watch" || c == "stuck-key-line-watch") keyLineWatch(r, false);
     else if (c == "dash-line-watch") keyLineWatch(r, true);
     else if (c == "foot-no-watch") footNoWatch(r);
     else if (c == "cw-watts-cap") cwWattsCap(r);
+    else if (c == "watts-edges-12") wattsEdges(r, 12);
+    else if (c == "watts-edges-20") wattsEdges(r, 20);
+    else if (c == "watts-edges-30") wattsEdges(r, 30);
+    else if (c == "watts-edges-45") wattsEdges(r, 45);
+    else if (c == "watts-back") wattsBack(r);
+    else if (c == "mox-dots") moxDots(r);
+    else if (c == "zero-mox-key") zeroMoxKey(r);
+    else if (c == "zero-mox-tune") zeroMoxTune(r);
     else if (c.rfind("band-drive-", 0) == 0) bandDrive(r, c.substr(11));
+    else if (c == "drive-in-gap") driveInGap(r);
+    else if (c == "drive-simplex") driveSimplex(r);
+    else if (c == "drive-split-moves") driveSplitMoves(r);
+    else if (c == "drive-set-again") driveSetAgain(r);
+    else if (c == "drive-set-folded") driveSetFolded(r);
     else if (c == "quick-release") quickRelease(r);
+    else if (c == "tune-text") tuneText(r);
     else if (c.rfind("swr-off-", 0) == 0) swrOffMeanwhile(r, c.substr(8));
     else if (c.rfind("cw-watts-", 0) == 0) cwWatts(r, c.substr(9));
     else if (c == "rekey-swr") rekey(r, Cut::Swr);

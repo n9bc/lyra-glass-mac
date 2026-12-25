@@ -2,6 +2,10 @@
 
 #include "CwKeyer.h"
 
+#include "platform/thread_priority.h"
+
+#include <QDebug>
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -151,6 +155,13 @@ void CwKeyer::dropFrom(const void* owner) {
 }
 
 void CwKeyer::run() {
+    // An ordinary thread wakes up to 5 ms late for an edge on an idle Mac, and later
+    // on a busy one.  The work at an edge is far less than the 0.6 ms that a 5 ms
+    // period asks for.  While this thread waits for m_, macOS lends whoever holds it
+    // a higher priority.  Does nothing on Windows.
+    if (!lyra::platform::promoteCurrentThreadToRealTime(5'000'000))
+        qWarning("CW keyer: %s, so its timing can be some ms off",
+                 lyra::platform::realTimeSchedulingStatus());
     std::unique_lock<std::mutex> lk(m_);
     for (;;) {
         // Idle: wait for work (or shutdown).

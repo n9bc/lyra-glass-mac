@@ -680,7 +680,7 @@ target_compile_definitions(lyra PRIVATE
 #   * MMCSS has no equivalent; the win32_compat.h and WDSP-shim stand-ins
 #     raise the calling thread to QOS_CLASS_USER_INTERACTIVE instead
 #     (libSystem — nothing to link).  src/platform/thread_priority.cpp's
-#     Mach time-constraint helper is not wired to any thread yet.
+#     Mach time-constraint helper is only for the software CW keyer.
 #   * App Nap / idle sleep are held off while a radio streams by
 #     src/platform/app_activity_mac.mm (NSProcessInfo, Foundation).
 #   * src/platform/open_folder_mac.mm shows a folder in Finder (NSWorkspace,
@@ -2025,7 +2025,7 @@ if(APPLE)
             rekey-swr rekey-floor rekey-watts
             xvtr-outside xvtr-two xvtr-shift xvtr-edges xvtr-normal xvtr-mcp
             xvtr-changes-mox xvtr-changes-tune xvtr-changes-key xvtr-changes-text xvtr-moves
-            xvtr-ways stuck-xvtr
+            xvtr-ways xvtr-reconnect xvtr-repeater stuck-xvtr
             connect-frames end-tx-off end-inhibit end-trip end-limit
             held-stopped stuck-held live-key foot-bounces lock-order typing-again
             zero-text zero-key zero-tune zero-fold zero-filter zero-connect zero-p2
@@ -2036,13 +2036,16 @@ if(APPLE)
             filter-settle filter-settle-band filter-mox-gap
             filter-mox-gap-split filter-mox-time filter-back filter-cancel filter-recall stuck-filter
             gap-messages gap-speeds gap-ten gap-queue gap-stop gap-hold gap-typed gap-tci send-result
-            tci-gone zero-any-mode cap-any-mode key-line-watch stuck-key-line-watch
+            tci-gone tci-tune zero-any-mode cap-any-mode key-line-watch stuck-key-line-watch
             dash-line-watch foot-no-watch
             cw-watts-typed cw-watts-macro cw-watts-tci cw-watts-key cw-watts-usb-key
             cw-watts-paddle cw-watts-dits cw-watts-mox-paddle cw-watts-cap
+            watts-edges-12 watts-edges-20 watts-edges-30 watts-edges-45 watts-back
+            mox-dots zero-mox-key zero-mox-tune
             swr-off-watts swr-off-tune swr-off-limit swr-off-cw-watts swr-off-cw-limit
             band-drive-mox band-drive-tune band-drive-key band-drive-paddle band-drive-text
-            quick-release)
+            drive-in-gap drive-simplex drive-split-moves drive-set-again drive-set-folded
+            quick-release tune-text)
         string(REPLACE "-" "_" _name "${_case}")
         add_test(NAME cw_protection_${_name} COMMAND test_cw_protection ${_case})
         set_tests_properties(cw_protection_${_name} PROPERTIES TIMEOUT 120)
@@ -2055,6 +2058,18 @@ if(APPLE)
         set_tests_properties(cw_protection_${_name} PROPERTIES RUN_SERIAL TRUE)
     endforeach()
 endif()
+
+# The software CW keyer makes its key edges on time.
+#   ctest --test-dir build -R '^cw_keyer_timing$'
+add_executable(test_cw_keyer_timing
+    scratch/test_cw_keyer_timing.cpp
+    src/tx/CwKeyer.cpp
+    src/tx/CwMorse.cpp
+    src/platform/thread_priority.cpp)
+target_include_directories(test_cw_keyer_timing PRIVATE src)
+target_link_libraries(test_cw_keyer_timing PRIVATE Qt6::Core)
+set_target_properties(test_cw_keyer_timing PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+add_test(NAME cw_keyer_timing COMMAND test_cw_keyer_timing)
 
 # Qt-free colour helpers (src/color_hex.h) that replace QColor in the spot
 # store; expected values come from QColor, so a pass means unchanged colours.
