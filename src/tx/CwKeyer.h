@@ -64,10 +64,21 @@ public:
     CwKeyer(const CwKeyer&)            = delete;
     CwKeyer& operator=(const CwKeyer&) = delete;
 
-    // Translate `text` at `wpm` / `weightPct` and enqueue its
-    // elements. If a message is already playing, the new elements are
-    // appended (continuous send, like a logger queuing). Thread-safe.
-    void send(const std::string& text, int wpm, int weightPct = 50);
+    // The gap before a message that follows something still going out or
+    // waiting. A space at the join (its own, or one before it) makes it one
+    // word gap, never two. From idle there is no gap.
+    enum class Gap { Letter, Word };
+
+    // Translate `text` at `wpm` / `weightPct` and enqueue it behind all that
+    // is queued or typed so far (continuous send, like a logger queuing).
+    // True: it was taken, not that it will be sent in full, since a stop can
+    // still end it. False: nothing in it can be keyed. Thread-safe.
+    bool send(const std::string& text, int wpm, int weightPct = 50,
+              Gap before = Gap::Word);
+
+    // A space sent by itself: a word gap behind what is going out, and
+    // nothing at all from idle. Thread-safe.
+    void space(int wpm);
 
     // ── Type-ahead (CWX kbufnew/kbufold model, faithful to Thetis
     // cwx.cs) ──────────────────────────────────────────────────────
@@ -102,8 +113,13 @@ public:
                       const std::string& suffix, int wpm, int weightPct = 50);
     bool correctCall(const std::string& call, int wpm, int weightPct = 50);
 
+    // While held, what is sent waits and starts in full afterwards.  What is going out
+    // already goes on.  abort() drops it all the same.
+    void setHeld(bool on);
+
     // Immediately abort: flush the queue + the staging tail, drop key
-    // + cwx_ptt, end the message (CWX Esc). Safe to call from any
+    // + cwx_ptt, end the message (CWX Esc). What is sent after it is not
+    // part of that, also while the key is still let go. Safe to call from any
     // thread (a paddle interrupt or operator Stop). Thread-safe.
     void abort();
 
@@ -122,6 +138,13 @@ private:
         int  weight = 50;
         bool callsign = false;
         bool prosign = false;
+        // A message sent whole has its elements here and no glyph; it is not
+        // editable. queueMessage puts an item with neither ahead of its
+        // letters, for the gap before them.
+        enum class Kind { Letter, Whole, Join } kind = Kind::Letter;
+        Gap  before = Gap::Word;             // Whole
+        bool queued = false;                 // Letter: of queueMessage, not typed
+        std::vector<CwElement> elems;        // Whole
     };
     std::vector<PendingChar> parseAtoms(const std::string& text, bool callsign,
                                         int wpm, int weight) const;
@@ -136,13 +159,16 @@ private:
 
     std::mutex              m_;
     std::condition_variable cv_;
-    std::vector<CwElement>  queue_;         // pending elements (guarded by m_)
-    std::deque<PendingChar> pending_;       // editable type-ahead tail (guarded by m_)
+    std::vector<CwElement>  queue_;         // the item on the air (guarded by m_)
+    std::deque<PendingChar> pending_;       // all behind it, in order: the editable
+                                            // type-ahead tail and whole messages (guarded by m_)
+    bool                    inRun_ = false;    // elements are going out, or held between messages
     std::string             committedText_; // chars keyed this run, for display (guarded by m_)
     std::string             callSent_;       // callsign letters already committed
     bool                    callWindowDone_ = true;
     bool                    holdAfter_ = false;
     bool                    holdAnnounced_ = false;
+    bool                    held_  = false;
     bool                    abort_ = false;
     bool                    stop_  = false;  // thread-exit request
     std::atomic<bool>       busy_{false};

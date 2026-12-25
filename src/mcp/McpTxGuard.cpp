@@ -2,6 +2,7 @@
 
 #include "mcp/McpTxGuard.h"
 
+#include "engine/TxRules.h"
 #include "tx/CwMorse.h"
 
 #include <QDateTime>
@@ -239,7 +240,10 @@ QJsonObject TxGuard::refusal(TxKind kind, const QString &cwText) const
     if (r.txInhibit) return refuse(QStringLiteral("tx_inhibit"), QStringLiteral("TX inhibit is on"));
     if (r.swrTripped)
         return refuse(QStringLiteral("swr_tripped"), QStringLiteral("the SWR protection has tripped"));
-    if (r.txLockout) return refuse(QStringLiteral("tx_lockout"), QStringLiteral("a TX lockout is on"));
+    const QString &lockout = kind == TxKind::Tune ? r.tuneLockoutWhy : r.txLockoutWhy;
+    if (r.txLockout || !lockout.isEmpty())
+        return refuse(QStringLiteral("tx_lockout"),
+                      lockout.isEmpty() ? QStringLiteral("a TX lockout is on") : lockout);
     if (!modeSuits(kind, r.mode)) {
         QString why;
         switch (kind) {
@@ -252,6 +256,11 @@ QJsonObject TxGuard::refusal(TxKind kind, const QString &cwText) const
     }
     if (kind == TxKind::Cw && r.cwDriveZero)
         return refuse(QStringLiteral("drive_zero"), QStringLiteral("the drive is at 0%; raise it to send CW"));
+    if (kind == TxKind::Cw && r.cwFilter)
+        return refuse(QStringLiteral("cw_split_filter"),
+                      QString::fromUtf8(lyra::engine::txrules::operatorText(
+                          r.cwXit ? lyra::engine::txrules::Refusal::CwXit
+                                  : lyra::engine::txrules::Refusal::CwFilter)));
     if (const QString &bp = bandProblemFor(kind, r); !bp.isEmpty())
         return refuse(QStringLiteral("out_of_band"),
                       QStringLiteral("the band plan objects at %1: %2").arg(mhz(r.txHz), bp));
@@ -462,7 +471,8 @@ void TxGuard::poll()
     if (!r.streaming) return end(QStringLiteral("the radio stopped streaming"), true);
     if (r.txInhibit) return end(QStringLiteral("TX inhibit came on"), true);
     if (r.swrTripped) return end(QStringLiteral("the SWR protection tripped"), true);
-    if (r.txLockout) return end(QStringLiteral("a TX lockout came on"), true);
+    if (r.txLockout)
+        return end(r.txLockoutWhy.isEmpty() ? QStringLiteral("a TX lockout came on") : r.txLockoutWhy, true);
     if (kind_ == TxKind::Cw && r.cwDriveZero) return end(QStringLiteral("the drive went to 0%"), true);
     if (r.vox) return end(QStringLiteral("VOX came on"), true);
     if (keyedOther(kind_, r)) {

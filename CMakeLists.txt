@@ -1424,6 +1424,7 @@ add_executable(test_mcp_tx_guard
     scratch/test_mcp_tx_guard.cpp
     src/mcp/McpTxGuard.h
     src/mcp/McpTxGuard.cpp
+    src/engine/TxRules.cpp
     src/tx/CwMorse.cpp
 )
 target_include_directories(test_mcp_tx_guard PRIVATE src)
@@ -1687,6 +1688,7 @@ add_executable(test_mcp_server
     src/mcp/McpServer.cpp
     src/mcp/McpTxGuard.h
     src/mcp/McpTxGuard.cpp
+    src/engine/TxRules.cpp
     src/tx/CwMorse.cpp
     src/net/Ipv4.h src/net/Ipv4.cpp
     src/net/Resolve.h src/net/Resolve.mm
@@ -1999,23 +2001,35 @@ if(APPLE)
             timelimit-mox timelimit-held timelimit-sending timelimit-text
             timelimit-overs timelimit-bypass
             lift send-again stuck-line settings mox-after fold fold-floor
-            leave-cw leave-cw-stopped eleven-text p2-text
+            leave-cw leave-cw-stopped eleven-text p2-text p2-text-after-mox
             keyjack-tx-off keyjack-inhibit foot-tx-off foot-inhibit
             text-tx-off text-inhibit text-convert text-typing
             text-last-check text-correct text-timing held-refuses stuck-tx-off pa-switch
             tx-off-reconnect tx-off-silent startup-inhibit other-locks
             tx-off-early p2-tx-off p2-refused host-keyed
+            rekey-swr rekey-floor rekey-watts
+            xvtr-outside xvtr-two xvtr-shift xvtr-edges xvtr-normal xvtr-mcp
+            xvtr-changes-mox xvtr-changes-tune xvtr-changes-key xvtr-changes-text xvtr-moves
+            xvtr-ways stuck-xvtr
             connect-frames end-tx-off end-inhibit end-trip end-limit
             held-stopped stuck-held live-key foot-bounces lock-order typing-again
-            zero-text zero-key zero-tune zero-fold zero-connect zero-p2
-            lna-receive lna-text lna-key lna-mox lna-tune)
+            zero-text zero-key zero-tune zero-fold zero-filter zero-connect zero-p2
+            lna-receive lna-text lna-key lna-mox lna-tune
+            filter-rows filter-offsets filter-text filter-keyjack filter-ends filter-mox filter-foot
+            filter-changes-mox filter-changes-tune filter-changes-key filter-changes-text
+            filter-later filter-one-frequency filter-saved filter-p2 filter-told filter-leave-cw
+            filter-settle filter-settle-band filter-mox-gap
+            filter-mox-gap-split filter-mox-time filter-back filter-cancel filter-recall stuck-filter
+            gap-messages gap-speeds gap-ten gap-queue gap-stop gap-hold gap-typed gap-tci send-result)
         string(REPLACE "-" "_" _name "${_case}")
         add_test(NAME cw_protection_${_name} COMMAND test_cw_protection ${_case})
         set_tests_properties(cw_protection_${_name} PROPERTIES TIMEOUT 120)
     endforeach()
     # These hold the program to real time, some to a few ms: nothing beside them.
     foreach(_name queue_pause slowest_text slowest_paddle over_start mox_fold mox_tap text_timing
-            p2_text)
+            p2_text p2_text_after_mox filter_settle filter_settle_band filter_mox_gap filter_mox_gap_split
+            filter_mox_time filter_back filter_cancel gap_messages gap_speeds gap_ten gap_queue gap_stop gap_hold gap_typed gap_tci send_result
+            xvtr_normal)
         set_tests_properties(cw_protection_${_name} PROPERTIES RUN_SERIAL TRUE)
     endforeach()
 endif()

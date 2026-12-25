@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "engine/TxRules.h"
 #include "xvtr_math.h"   // lyra::xvtr::kSlotCount — shared with OcControl
 
 #include <QObject>
@@ -62,8 +63,8 @@ public:
     // Radio DDS / DUC / DDC Hz for a displayed RF. Identity when no
     // enabled slot contains rfHz. Negative IF is clamped to 0.
     int ddsHz(qint64 rfHz) const;
-    bool disablePaForRf(quint32 rfHz) const;
-    bool rxOnlyForRf(quint32 rfHz) const;
+    // The slot rfHz is in, for the transmit rules (engine/TxRules.h).
+    lyra::engine::txrules::XvtrEnd txEnd(qint64 rfHz) const;
     Q_INVOKABLE int matchingSlot(qint64 rfHz) const;
 
 signals:

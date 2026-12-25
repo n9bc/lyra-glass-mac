@@ -88,7 +88,10 @@ QVariantList MemoryStore::list() const {
 void MemoryStore::recall(int index) {
     if (index < 0 || index >= presets_.size()) return;
     const Preset &p = presets_[index];
-    if (stream_ && stream_->txBlocksBandJump(quint32(p.freq))) return;
+    // All of it or nothing: also when only its transmit side would be refused below.
+    if (stream_ && stream_->txBlocksMemory(quint32(p.freq), p.offsetHz != 0,
+                                           quint32(qint64(p.freq) + p.offsetHz)))
+        return;
     emit aboutToTune();
     // Freq first, then mode (see TimeStations::tune) — so recalling a
     // preset doesn't overwrite the mode memory of the band we're leaving,

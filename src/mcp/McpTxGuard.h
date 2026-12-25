@@ -76,7 +76,11 @@ public:
         bool manualSource = true;     // the key now is the console's (PttSource::Manual)
         bool txInhibit = false;
         bool swrTripped = false;
-        bool txLockout = false;       // a lockout (convert, RX-only transverter, a held key) holds TX off
+        bool txLockout = false;       // a lockout (convert, a transverter, a held key) holds TX off
+        QString txLockoutWhy;         // what the console says of it, where MCP says the same
+        QString tuneLockoutWhy;       // the same for TUNE, which may be refused by itself
+        bool cwFilter = false;        // CW would go through the wrong filter (split across filters)
+        bool cwXit = false;           // and that only because of XIT
         bool cwDriveZero = false;     // CW at 0% drive on an HL2: refused, it would still send
         QString mode;                 // the transmit mode: "USB", "CWU" ...
         double drivePct = 0;          // what MOX, 2-Tone and CW key at, % of full drive

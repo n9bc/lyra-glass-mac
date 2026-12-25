@@ -46,7 +46,7 @@ public:
     void requestMox(bool on, PttSource = PttSource::Manual) { key(on); }
     void requestMox(bool on, PttSource source, lyra::engine::txrules::Source gate);
     void requestMoxFromTci(bool on) { requestMox(on, PttSource::Tci, lyra::engine::txrules::Source::Tci); }
-    bool keyDownAllowed(lyra::engine::txrules::Source, bool = false) { return allowed; }
+    bool keyDownAllowed(lyra::engine::txrules::Source, bool = false, bool = false) { return allowed; }
     std::atomic<bool> tuneEnabled_{false};
     bool moxActive() const { return moxActive_; }
     bool afterKeyup(std::function<void()> next);
@@ -82,6 +82,7 @@ private:
     void refreshPsWire() { reached(lyra::wire::XmitBit ? QStringLiteral("wire on") : QStringLiteral("wire off")); }
     void applyRx2GroundBit(bool) {}
     void updateOcPattern(bool) {}
+    void syncPaHold_() {}
     void setInjectTxIq(bool on) { inject = on; }
 
     void fsmAdvance();
@@ -94,6 +95,7 @@ private:
     void armTxSafetyTimer();
     void cancelTxSafetyTimer();
     void onTxSafetyTimeout();
+    void armSwrProtect() {}
 
     static constexpr int kAttOnTxDisabledDb = 0;
     struct { std::function<void()> start, stop; } txControl_;
@@ -106,7 +108,7 @@ private:
     std::function<void()> afterKeyup_;
     int attOnTxDb_ = 31;
     int moxDelayMs_ = 1, rfDelayMs_ = 1, spaceMoxDelayMs_ = 1, txStopDelayMs_ = 1, pttOutDelayMs_ = 1;
-    QTimer *txSafetyTimer_ = nullptr;
+    QTimer *txSafetyTimer_ = nullptr, *swrEvalTimer_ = nullptr;
     QString text_;
     std::function<void()> then_;
 };

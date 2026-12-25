@@ -20,7 +20,6 @@
 #include "mcp/McpTxGuard.h"
 #include "prefs.h"
 #include "wdsp_engine.h"
-#include "xvtrslots.h"
 
 #include <QDebug>
 #include <QJsonObject>
@@ -43,7 +42,6 @@ using lyra::ipc::HL2Stream;
 using lyra::ui::BandPlan;
 using lyra::ui::Prefs;
 using lyra::ui::TxWarning;
-using lyra::ui::XvtrSlots;
 
 namespace {
 
@@ -105,16 +103,25 @@ TxPort::Radio EngineTxPort::radio() const
     r.txInhibit = st->txInhibit();
     r.swrTripped = st->swrProtectTripped();
     // The other TX lockouts the console honours.  HL2Stream's keying funnel
-    // refuses a key-down while the MP4 converter runs, on an RX-only
-    // transverter slot at the TX frequency (the same check, on the same
-    // frequency), and while a key held down at the radio has the PA held off.
-    bool lockout = st->convertLockout();
-    if (XvtrSlots *xv = st->xvtrSlots()) lockout = lockout || xv->rxOnlyForRf(st->txFreqHz());
-    lockout = lockout || st->keyDownRefusal(lyra::engine::txrules::Source::Console)
-                             == lyra::engine::txrules::Refusal::KeyHeld;
-    r.txLockout = lockout;
-    r.cwDriveZero = st->keyDownRefusal(lyra::engine::txrules::Source::CwKeyer)
-        == lyra::engine::txrules::Refusal::CwDriveZero;
+    // refuses a key-down while the MP4 converter runs, where a
+    // transverter rules it out (its own check, asked here), and while a key held
+    // down at the radio has the PA held off.
+    const auto why = st->keyDownRefusal(lyra::engine::txrules::Source::Console);
+    const auto tuneWhy = st->keyDownRefusal(lyra::engine::txrules::Source::Console, /*cw=*/false,
+                                            /*tune=*/true);
+    const auto xvtrText = [](lyra::engine::txrules::Refusal x) {
+        return lyra::engine::txrules::isXvtr(x)
+            ? QString::fromUtf8(lyra::engine::txrules::operatorText(x)) : QString();
+    };
+    r.txLockoutWhy = xvtrText(why);
+    r.tuneLockoutWhy = xvtrText(tuneWhy);
+    r.txLockout = st->convertLockout() || lyra::engine::txrules::isXvtr(why)
+        || why == lyra::engine::txrules::Refusal::KeyHeld
+        || tuneWhy == lyra::engine::txrules::Refusal::KeyHeld;   // 0% drive in CW hides it in `why`
+    const auto cw = st->keyDownRefusal(lyra::engine::txrules::Source::CwKeyer);
+    r.cwFilter = lyra::engine::txrules::isCwFilter(cw);
+    r.cwXit = cw == lyra::engine::txrules::Refusal::CwXit;
+    r.cwDriveZero = cw == lyra::engine::txrules::Refusal::CwDriveZero;
 
     const Prefs *pr = prefs_.data();
     // RX1's mode is the transmit mode, as the band plan's advisory takes it.

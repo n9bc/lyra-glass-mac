@@ -169,6 +169,15 @@ static void testRefusals()
         g.port.r.swrTripped = false;
         g.port.r.txLockout = true;
         check("a TX lockout", g.code(g.guard->key(TxKind::Mox, 5, {}, {})) == QLatin1String("tx_lockout"));
+        g.port.r.txLockoutWhy = QStringLiteral("the console's words");
+        const auto o = g.guard->key(TxKind::Mox, 5, {}, {});
+        check("... and in the console's words", g.code(o) == QLatin1String("tx_lockout")
+                                                     && o.value(QStringLiteral("message")).toString() == g.port.r.txLockoutWhy);
+        g.port.r.txLockout = false;
+        g.port.r.txLockoutWhy.clear();
+        g.port.r.tuneLockoutWhy = QStringLiteral("only Tune");
+        check("... or for TUNE alone", g.code(g.guard->key(TxKind::Tune, 5, {}, {})) == QLatin1String("tx_lockout")
+                                           && g.guard->refusal(TxKind::Mox).isEmpty());
     }
     {
         Rig g;
@@ -178,6 +187,23 @@ static void testRefusals()
         check("send_cw at 0% drive", g.code(g.guard->key(TxKind::Cw, {}, QStringLiteral("CQ"), {})) == QLatin1String("drive_zero"));
         g.port.r.cwDriveZero = false;
         check("set_mox in CW", g.code(g.guard->key(TxKind::Mox, 5, {}, {})) == QLatin1String("wrong_mode"));
+        g.port.r.cwFilter = true;
+        const QJsonObject o = g.guard->key(TxKind::Cw, {}, QStringLiteral("CQ"), {});
+        check("send_cw, split across filters",
+              g.code(o) == QLatin1String("cw_split_filter")
+                  && o.value(QStringLiteral("message")).toString().contains(QLatin1String("Turn split off")));
+        g.port.r.cwXit = true;
+        check("send_cw, XIT on another filter",
+              g.guard->key(TxKind::Cw, {}, QStringLiteral("CQ"), {}).value(QStringLiteral("message")).toString()
+                  == QLatin1String("XIT puts transmit on another filter. Turn XIT off, or make it smaller."));
+        check("... nothing keyed", g.port.calls.isEmpty());
+        g.port.r.mode = QStringLiteral("USB");
+        check("set_mox, split across filters: MOX moves them itself",
+              g.code(g.guard->key(TxKind::Mox, 5, {}, {})) != QLatin1String("cw_split_filter"));
+        g.guard->stop(QStringLiteral("test"), {});
+    }
+    {
+        Rig g;
         g.port.r.mode = QStringLiteral("AM");
         check("2-Tone in AM", g.code(g.guard->key(TxKind::TwoTone, 5, {}, {})) == QLatin1String("wrong_mode"));
         g.port.r.mode = QString();
@@ -430,6 +456,15 @@ static void testWhileKeyed()
         g.advance(100);
         check(c.name, !g.guard->keyed() && g.guard->blocked() && g.port.calls.last() == QLatin1String("unkey"));
         check("... and the next key-down is refused", g.code(g.guard->key(TxKind::Mox, 5, {}, {})) == QLatin1String("blocked"));
+    }
+    {
+        Rig g;
+        g.keyOnAir(TxKind::Mox, 20);
+        g.port.r.txLockout = true;
+        g.port.r.txLockoutWhy = QStringLiteral("the console's words");
+        g.advance(100);
+        check("a lockout with words of its own -> block, and says them",
+              g.guard->blocked() && g.guard->blockReason() == g.port.r.txLockoutWhy);
     }
     {
         Rig g;

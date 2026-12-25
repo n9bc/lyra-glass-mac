@@ -37,12 +37,6 @@ BandMemory::BandMemory(Prefs *prefs, lyra::ipc::HL2Stream *stream,
                         bandMemPfx() + currentBand_ +
                         QStringLiteral("/lna"), db);
                 });
-        // Task #27 — per-band TX drive memory.  Save the current band's
-        // drive whenever the operator changes it (UI tx panel) so a
-        // future return to this band restores their per-band setting.
-        // applying_ guards out the change WE make while restoring.  No
-        // lnaSetByOperator-equivalent distinction is needed here because
-        // there's no Auto-drive that roams; every set is the operator.
         connect(stream_, &lyra::ipc::HL2Stream::autoLnaChanged, this,
                 [this]() {
                     if (applying_ || currentBand_.isEmpty() || !stream_)
@@ -60,7 +54,13 @@ BandMemory::BandMemory(Prefs *prefs, lyra::ipc::HL2Stream *stream,
                         QStringLiteral("/rxPort"),
                         stream_->hl2RxPort() == 2 ? 2 : 0);
                 });
-        connect(stream_, &lyra::ipc::HL2Stream::txDriveLevelChanged, this,
+        // Task #27 — per-band TX drive memory.  Save the current band's
+        // drive whenever the operator changes it (UI tx panel) so a
+        // future return to this band restores their per-band setting.
+        // applying_ guards out the change WE make while restoring.  Not
+        // txDriveLevelChanged: that also fires when the SWR or watts
+        // protection folds the drive.
+        connect(stream_, &lyra::ipc::HL2Stream::txDriveSetByOperator, this,
                 [this](int level) {
                     if (applying_ || currentBand_.isEmpty()) return;
                     QSettings().setValue(

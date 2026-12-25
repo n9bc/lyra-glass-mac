@@ -38,6 +38,36 @@ OcControl::OcControl(QObject *parent)
     }
 }
 
+OcControl::Table OcControl::table() const {
+    Table t{rxA_, txA_, rxB_, txB_, rxXvtr_, txXvtr_, {}, {}, {}, splitPins_, rxABitMask_};
+    for (int g = 0; g < kGroups; ++g) {
+        for (int p = 0; p < kPins; ++p) {
+            t.txPinAction[g][p] = txPinAction_[g][p];
+            t.txPinPa[g][p]     = txPinPa_[g][p];
+            t.rxPinPa[g][p]     = rxPinPa_[g][p];
+        }
+    }
+    return t;
+}
+
+void OcControl::setTable(const Table &t) {
+    rxA_ = t.rxA;
+    txA_ = t.txA;
+    rxB_ = t.rxB;
+    txB_ = t.txB;
+    rxXvtr_ = t.rxXvtr;
+    txXvtr_ = t.txXvtr;
+    for (int g = 0; g < kGroups; ++g) {
+        for (int p = 0; p < kPins; ++p) {
+            txPinAction_[g][p] = t.txPinAction[g][p];
+            txPinPa_[g][p]     = t.txPinPa[g][p];
+            rxPinPa_[g][p]     = t.rxPinPa[g][p];
+        }
+    }
+    splitPins_  = t.splitPins;
+    rxABitMask_ = t.rxABitMask;
+}
+
 // ---- row index space -------------------------------------------------------
 
 int OcControl::bcRow(int bc) const {

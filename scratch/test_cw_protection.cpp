@@ -9,12 +9,20 @@
 // down has to be let go first, and until then MOX, Tune and the rest are refused too:
 // the radio sends a full carrier for a key that is down under MOX.
 //
+// In CW the filter pins stay on VFO A's receive row, so split across filters is a lock
+// for CW and the KEY jack, not for MOX; and no pin moves while anything is on the air.
+//
 // No radio: no socket is opened and the watts are made up.  Settings are in a
 // temporary folder.
 //   ctest --test-dir build -R '^cw_protection'
 
+#include "bridge/panel_objects.h"
 #include "hl2_stream.h"
 #include "engine/TxController.h"
+#include "mcp/McpEngine.h"
+#include "mcp/McpEngineTxPort.h"
+#include "memorystore.h"
+#include "tci_server.h"
 #include "tx/CwKeyer.h"
 #include "wire/Ep6RecvThread.h"
 #include "wire/ForceCandC.h"
@@ -97,6 +105,19 @@ template <auto T> struct AutoLna {
 };
 QTimer &autoLnaOf(HL2Stream &);
 template struct AutoLna<&HL2Stream::autoLnaTimer_>;
+// MOX as it is asked for, before the radio has it.
+template <auto M> struct Asked {
+    friend bool askedOf(HL2Stream &s) { return s.*M; }
+};
+bool askedOf(HL2Stream &);
+template struct Asked<&HL2Stream::requestedMox_>;
+
+// One element of text, as the keyer's thread gives it.
+template <auto F> struct CwxKey {
+    friend bool elementOf(HL2Stream &s, bool down) { return (s.*F)(down); }
+};
+bool elementOf(HL2Stream &, bool down);
+template struct CwxKey<&HL2Stream::setCwxKey>;
 
 // In place of wire/MetisFrame.cpp: the datagrams the app composes come here, and
 // not one of them leaves the program.
@@ -203,14 +224,45 @@ struct Radio {
     double moxOffMs = -1e9;         // the MOX bit went off
     double keyRfMs = -1e9;          // a key at the radio was last on the air
     int keyRf = 0;                  // cycles with that, a full carrier
+    int pins = -1;                  // the filter pins, as the radio was last told
+    int hotPins = 0;                // times they moved with a key on the air
+    bool paAtPins = false;          // the PA was on as they last moved
+    bool losePins = false;          // the next datagram that moves them is lost
+    static constexpr double kRelayMs = 15;   // what a filter's relay needs
+    int aloneRf = 0;                // cycles with a key on the air and no MOX
+    int relayRf = 0;                // cycles with a key on the air before it has settled
+    int mutedText = 0;              // cycles of text's marks that went out without the PA
+    double textMs = 1e18;           // this mark began: the next datagram has it
+    double pinsMs = -1e9, paOnMs = -1e9, paOffMs = -1e9, moxOnMs = -1e9;
+    // A key or text is on the air: the radio keys itself.
+    bool keysItself() const {
+        const auto *p = lyra::wire::prn;
+        const bool pa = wired ? told.run && told.pa : (lyra::wire::ApolloTuner & 0x08) != 0;
+        return pa && (jack || dash || (p->tx[0].cwx && (wired ? told.cw : bool(p->cw.cw_enable))));
+    }
     void hear(const std::uint8_t *payload) {
+        for (int half = 0; losePins && half < 2; ++half) {
+            const std::uint8_t *cc = payload + 512 * half + 3;
+            if (((cc[0] >> 1) & 0x3f) == 0x00 && pins != cc[2] >> 1) { losePins = false; return; }
+        }
         for (int half = 0; half < 2; ++half) {
             const std::uint8_t *cc = payload + 512 * half + 3;
             const bool mox = cc[0] & 1;
             if (told.mox && !mox) moxOffMs = ms;
+            if (!told.mox && mox) moxOnMs = ms;
             told.mox = mox;
             const int address = (cc[0] >> 1) & 0x3f;
-            if (address == 0x09) told.pa = (cc[2] & 0x08) != 0;
+            if (address == 0x09) {
+                const bool pa = (cc[2] & 0x08) != 0;
+                if (pa != told.pa) (pa ? paOnMs : paOffMs) = ms;
+                told.pa = pa;
+            }
+            if (address == 0x00 && pins != cc[2] >> 1) {
+                if (pins >= 0 && keysItself()) ++hotPins;
+                pins = cc[2] >> 1;
+                pinsMs = ms;
+                paAtPins = told.pa;
+            }
             if (address == 0x0f) told.cw = (cc[1] & 1) != 0;
         }
     }
@@ -242,6 +294,10 @@ struct Radio {
         const bool moxCarrier = (wired ? told.mox : bool(lyra::wire::XmitBit)) && txMode != 3 && txMode != 4;
         rf = pa && (key || textKey || moxCarrier);
         if (pa && key) { ++keyRf; keyRfMs = ms; }
+        if (pa && key && !told.mox) ++aloneRf;
+        if (pa && (key || textKey) && ms - pinsMs < kRelayMs) ++relayRf;
+        textMs = textKey ? std::min(textMs, ms) : 1e18;
+        if (!pa && nextMs - kDatagramMs > textMs) ++mutedText;
         if (key || textKey) downMs = ms;
         const bool line = ms - downMs <= hangMs || foot || lineStuck;
         if (lyra::wire::ApolloFilt) ++relayMoves;
@@ -678,6 +734,7 @@ static void lastCheck(Rig &r) {
 // Morse from the edges the keyer makes: when each came and which way.
 struct Edges {
     std::vector<std::pair<double, bool>> list;        // the keyer's thread writes
+    std::atomic<size_t> count{0};                     // and this is for while it does
     std::chrono::steady_clock::time_point from;
     bool was = false;
     void listen(HL2Stream &st) {
@@ -687,6 +744,7 @@ struct Edges {
             was = key;
             list.emplace_back(std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - from).count(), key);
+            count = list.size();
         });
     }
 };
@@ -1656,6 +1714,74 @@ static void p2Text(Rig &r) {
     gone(500);
     r.st.setP2CwHost(true);
     gone(1000);
+}
+
+// Protocol 2: text that comes in the moment MOX has gone off is a new one, with MOX and
+// its carrier.  The keyer's thread ends the old run and starts the new one before this
+// thread gets to either; to have that every time, this thread waits for it there.
+static void p2TextAfterMox(Rig &r) {
+    r.radio.tick.stop();                              // it is the other radio's
+    int tone = -1;
+    HL2Stream::TxControl tx;
+    tx.setCwCarrier = [&tone](int t) { tone = t; };
+    r.st.registerTxControl(tx);
+    r.st.setP2CwHost(true);
+    r.mode(kCwu);
+    spin(100);
+    std::atomic<int> starts{0};
+    std::atomic<bool> held{false};
+    r.st.setCwEdgeHook([&](bool, bool ptt) { if (ptt && !held.exchange(ptt)) ++starts; else held = ptt; });
+    bool again = false;
+    int restarts = 0;
+    // Behind the stream's own slot, which has just ended the old text.
+    QObject::connect(&r.st, &HL2Stream::moxActiveChanged, &r.st, [&](bool on) {
+        if (on || !std::exchange(again, false)) return;
+        const int before = starts;
+        CHECK(r.st.sendCw("PARIS"));
+        QElapsedTimer t; t.start();
+        while (starts == before && t.elapsed() < 2000) QThread::msleep(1);
+        restarts += starts - before;
+    });
+    const std::string name = caseName;
+    for (const bool own : {true, false}) {            // whose MOX the old text had
+        for (int i = 0; i < 5; ++i) {
+            const std::string in = name + (own ? ", its own MOX" : ", the operator's MOX");
+            caseName = in.c_str();
+            if (!own) { r.st.requestMox(true); spin(150); }
+            sendText(r, 25);
+            spin(300 + 7 * i);
+            CHECK(r.st.moxActive() && tone >= 0);
+            again = true;
+            restarts = 0;
+            r.st.requestMox(false);
+            spin(300);
+            SAME(restarts, 1);
+            CHECK(r.st.cwKeyerBusy());
+            CHECK(r.st.moxActive() && tone >= 0);
+            QElapsedTimer t; t.start();
+            while (r.st.cwKeyerBusy() && t.elapsed() < 6000) spin(1);
+            CHECK(t.elapsed() > 1200);                // all of it: PARIS takes 2 s
+            spin(200);
+            CHECK(!r.st.moxActive() && tone == -1);   // and MOX goes with it
+        }
+    }
+    // What the old text still had on its way doesn't raise MOX again, however late it
+    // comes: here the keyer goes on for as long as MOX takes to go off.
+    caseName = "p2-text-after-mox, elements";
+    for (int i = 0; i < 5; ++i) {
+        sendText(r, 60);
+        spin(300 + 7 * i);
+        CHECK(r.st.moxActive());
+        int raised = 0;
+        const auto link = QObject::connect(&r.st, &HL2Stream::moxIntentPulse, &r.st, [&] { ++raised; });
+        r.st.requestMox(false);
+        for (int k = 0; k < 4; ++k) { elementOf(r.st, k & 1); QCoreApplication::processEvents(); }
+        spin(600);
+        QObject::disconnect(link);
+        SAME(raised, 0);
+        CHECK(!r.st.moxActive() && !r.st.cwKeyerBusy() && tone == -1);
+    }
+    r.st.setCwEdgeHook({});
 }
 
 // MOX refused as a text begins, on Protocol 2: the text ends there, instead of
@@ -2745,6 +2871,1863 @@ static void typingAgain(Rig &r) {
     SAME(r.radio.rfDuring(300), 0);
 }
 
+// ---- Filters --------------------------------------------------------------
+
+using lyra::engine::txrules::Source;
+using lyra::oc::OcAccessory;
+constexpr int kLsb = 0;
+constexpr quint32 k60 = 5357000, k40 = 7030000, k30 = 10110000, k20 = 14030000, k17 = 18080000;
+constexpr int kRow80 = 1, kRow40 = 3, kRow20 = 5;
+static const char *const kFilterText =
+    "CW split needs both VFOs on the same filter. Turn split off, or move VFO A to the transmit band.";
+static const char *const kXitText =
+    "XIT puts transmit on another filter. Turn XIT off, or make it smaller.";
+static const char *const kChangeText =
+    "Stop transmitting first. That change would switch the filters.";
+
+// Every move of the pins, and those that came with a carrier on the air or the MOX bit
+// out.  MOX moves them itself, before its bit goes out and after it is gone.
+struct PinWatch {
+    Rig &r;
+    int moves = 0, hot = 0;
+    QMetaObject::Connection link;
+    explicit PinWatch(Rig &rig) : r(rig) {
+        link = QObject::connect(&r.st, &HL2Stream::ocBitsChanged, &r.st, [this](int) {
+            ++moves;
+            if (!r.radio.wired && (lyra::wire::XmitBit || r.radio.keysItself())) ++hot;
+        });
+    }
+    ~PinWatch() { QObject::disconnect(link); }
+    int hotMoves() const { return hot + r.radio.hotPins; }
+};
+
+// VFO A on `a`, transmitting on VFO B, `b`.
+static void splitAt(Rig &r, quint32 a, quint32 b) {
+    r.st.setSplitEnabled(false);
+    r.st.setRx1FreqHz(a);
+    r.st.setVfoBHz(b);
+    r.st.setSplitEnabled(true);
+    CHECK(r.st.rx1FreqHz() == a && r.st.txFreqHz() == b && r.st.splitEnabled());
+}
+static void simplexAt(Rig &r, quint32 hz) {
+    r.st.setSplitEnabled(false);
+    r.st.setRx1FreqHz(hz);
+    CHECK(r.st.rx1FreqHz() == hz && r.st.txFreqHz() == hz);
+}
+// Is CW held back here?  A key in the jack, then text, each with its RF.
+static void cwHeldBack(Rig &r, bool held, const char *why = kFilterText) {
+    spin(200);                                        // past the wait for the filter
+    CHECK(paBit() == !held);
+    r.radio.key(true);
+    CHECK((r.radio.rfDuring(200) > 0) == !held);
+    REFUSED(held ? why : "");
+    r.radio.key(false);
+    spin(700);
+    CHECK(r.st.sendCw("E") == !held);
+    CHECK((r.radio.rfDuring(200) > 0) == !held);
+    REFUSED(held ? why : "");
+    spin(700);
+}
+
+// Which pairs of frequencies need another filter, by the transmit rows.
+static void filterRows(Rig &r) {
+    PinWatch pins(r);
+    r.mode(kCwu);
+    r.st.setCwKeyerSpeedWpm(40);
+    r.st.setOcAccessory(OcAccessory::N2adr);
+    const std::string name = caseName;
+    const auto pair = [&](const char *what, quint32 a, quint32 b, bool held) {
+        const std::string in = name + ", " + what + ", " + std::to_string(a) + " / " + std::to_string(b);
+        caseName = in.c_str();
+        splitAt(r, a, b);
+        cwHeldBack(r, held);
+        r.st.setSplitEnabled(false);                  // that is all it takes
+        CHECK(paBit());
+        REFUSED("");
+        caseName = "rows";
+    };
+    pair("N2ADR", k40, k20, true);
+    pair("N2ADR", k20, k40, true);
+    pair("N2ADR", k40, k30, true);
+    pair("N2ADR", k20, k17, true);
+    pair("N2ADR", k60, k40, false);                   // one filter for both
+    pair("N2ADR", k30, k20, false);
+    pair("N2ADR", k17, 21030000, false);
+    pair("N2ADR", 24900000, 28030000, false);
+    pair("N2ADR", k20, 14060000, false);
+
+    r.st.setOcAccessory(OcAccessory::Off);
+    pair("outputs off", k40, k20, false);
+
+    r.st.setOcAccessory(OcAccessory::N2adr);
+    r.st.ocControl()->setTxMaskA(kRow40, 0x08);       // as 20 m; the receive rows differ
+    r.st.noteOcGridEdited();
+    CHECK(r.st.ocAccessory() == OcAccessory::Custom);
+    pair("Custom, one transmit row", k40, k20, false);
+    r.st.ocControl()->setTxMaskA(kRow40, 0x18);
+    r.st.noteOcGridEdited();
+    pair("Custom, two", k40, k20, true);
+    // The table itself can be what changes, with the key up.
+    splitAt(r, k40, k20);
+    CHECK(!paBit());
+    r.st.ocControl()->setTxMaskA(kRow40, 0x08);
+    r.st.noteOcGridEdited();
+    CHECK(paBit());
+    r.st.setOcAccessory(OcAccessory::N2adr);
+    CHECK(!paBit());
+    r.st.setFilterBoardEnabled(false);
+    CHECK(!paBit());                                  // the pins move: not before they are there
+    spin(200);
+    CHECK(paBit());
+    r.st.setFilterBoardEnabled(true);
+    CHECK(!paBit());
+    SAME(pins.hotMoves(), 0);
+    CHECK(pins.moves > 0);
+    SAME(r.timeouts, 0);
+}
+
+// RIT moves no transmit frequency.  XIT does, and off the end of a band it leaves the row.
+static void filterOffsets(Rig &r) {
+    PinWatch pins(r);
+    r.mode(kCwu);
+    r.st.setOcAccessory(OcAccessory::N2adr);
+    simplexAt(r, 14348000);
+    r.st.setRitOffsetHz(9000);
+    r.st.setRitEnabled(true);
+    cwHeldBack(r, false);
+    r.st.setXitOffsetHz(1000);
+    r.st.setXitEnabled(true);
+    cwHeldBack(r, false);
+    r.st.setXitOffsetHz(9000);                        // 14.357: no filter there
+    cwHeldBack(r, true, kXitText);
+    r.mode(kUsb);                                     // it goes with CW as the other does
+    REFUSED("");
+    r.mode(kCwu);
+    CHECK(!r.st.sendCw("E"));
+    REFUSED(kXitText);
+    r.st.setXitOffsetHz(1000);
+    REFUSED("");
+    r.st.setXitOffsetHz(9000);
+    r.st.setXitEnabled(false);
+    CHECK(paBit());
+    REFUSED("");
+    splitAt(r, k40, k20);
+    r.st.setXitEnabled(true);
+    cwHeldBack(r, true);
+    r.st.setRx1FreqHz(k30);
+    cwHeldBack(r, false);
+    // Split on one filter, and only XIT leaves it.  With the VFOs apart as well, it is split.
+    r.st.setXitEnabled(false);
+    splitAt(r, k20, 14348000);
+    r.st.setXitEnabled(true);
+    cwHeldBack(r, true, kXitText);
+    r.st.setRx1FreqHz(k40);
+    REFUSED(kFilterText);
+    r.st.setRx1FreqHz(k20);
+    REFUSED(kXitText);
+    SAME(pins.hotMoves(), 0);
+}
+
+// Every way that text goes in, asked for with the filters wrong.
+static void filterText(Rig &r) {
+    PinWatch pins(r);
+    r.mode(kCwu);
+    r.st.setCwKeyerSpeedWpm(40);
+    r.st.setOcAccessory(OcAccessory::N2adr);
+    const std::vector<std::function<void()>> ask = {
+        [&] { CHECK(!r.st.sendCw("PARIS")); },
+        [&] { CHECK(!r.st.sendCw("PARIS", Source::Tci)); },
+        [&] { CHECK(!r.st.sendCwMacro("PARIS")); },
+        [&] { r.st.cwTypeAhead("PARIS"); },
+        [&] { r.st.cwQueueMessage("CQ TEST ", "N0CALL", " "); },
+        [&] { r.st.cwCorrectCallsign("N0CALL"); },
+    };
+    for (size_t i = 0; i < ask.size(); ++i) {
+        std::printf("info: way %d\n", int(i));
+        splitAt(r, k40, k20);
+        REFUSED("");
+        ask[i]();
+        REFUSED(kFilterText);
+        CHECK(!r.st.cwKeyerBusy());
+        SAME(r.radio.rfDuring(300), 0);
+        r.st.setRx1FreqHz(k20);                       // VFO A to the transmit band
+        REFUSED("");
+        SAME(r.radio.rfDuring(500), 0);               // it isn't kept for later
+        if (i == 5) continue;
+        r.st.sendCw("PARIS");
+        CHECK(r.radio.rfDuring(300) > 0);
+        r.st.abortCw();
+        spin(700);
+    }
+    splitAt(r, k40, k20);
+    CHECK(!r.st.sendCw("PARIS", Source::Mcp));        // it tells its client
+    REFUSED("");
+    CHECK(!mayKeyOf(r.st));                           // and past every gate, the last check
+    r.st.applyRemoteCw(true, true);
+    SAME(lyra::wire::prn->tx[0].cwx, 0);
+    r.st.applyRemoteCw(false, false);
+    // One lock more, and one less: the text follows what is in the way.
+    r.st.sendCw("E");
+    REFUSED(kFilterText);
+    r.st.setTxEnabled(false);
+    REFUSED("TX is off. Turn it on to transmit.");
+    r.st.setTxEnabled(true);
+    SAME(r.radio.rfDuring(300), 0);
+    CHECK(!paBit());
+    SAME(pins.hotMoves(), 0);
+}
+
+// A key in the KEY jack, whatever the mode: the radio would send it.
+static void filterKeyJack(Rig &r) {
+    PinWatch pins(r);
+    r.st.setOcAccessory(OcAccessory::N2adr);
+    r.st.setCwHangDelayMs(0);
+    const std::string name = caseName;
+    for (const int mode : {kCwu, kCwl, kLsb, kUsb}) {
+        for (const bool ring : {false, true}) {
+            const std::string in = name + ", mode " + std::to_string(mode) + (ring ? ", ring" : ", tip");
+            caseName = in.c_str();
+            timeoutSecOf(r.st) = mode == kCwu ? kLimitSec : 600;   // a key that is held back runs no limit
+            r.mode(mode);
+            splitAt(r, k40, k20);
+            spin(100);
+            REFUSED("");
+            bool &key = ring ? r.radio.dash : r.radio.jack;
+            key = true;
+            SAME(r.radio.rfDuring(mode == kCwu ? (kLimitSec + 1) * 1000 : 300), 0);
+            REFUSED(kFilterText);
+            CHECK(!r.st.moxActive() && !paBit());
+            key = false;
+            spin(400);
+            REFUSED(kFilterText);                     // it still is so
+            r.st.setSplitEnabled(false);
+            REFUSED("");
+            CHECK(paBit());                           // at once: the key is up
+            key = true;
+            CHECK(r.radio.rfDuring(200) > 0);
+            key = false;
+            spin(mode == kCwu ? 2500 : 700);          // the over with that key is done
+        }
+    }
+    // Where the foot switch keys MOX, a key's tip is still told from it.
+    caseName = "filter-keyjack, foot switch on";
+    r.st.setHwPttEnabled(true);
+    r.mode(kLsb);
+    splitAt(r, k40, k20);
+    r.radio.key(true);
+    SAME(r.radio.rfDuring(400), 0);
+    CHECK(!r.st.moxActive() && !paBit());
+    REFUSED(kFilterText);
+    r.radio.key(false);
+    spin(400);
+    SAME(r.timeouts, 0);
+    SAME(pins.hotMoves(), 0);
+}
+
+// The filters come right with a key held: it may not go on the air in the middle.
+static void filterEnds(Rig &r) {
+    r.radio.wire();
+    PinWatch pins(r);
+    const std::string name = caseName;
+    struct End { const char *what; std::function<void()> now; };
+    const std::vector<End> ends = {
+        {"split off", [&] { r.st.setSplitEnabled(false); }},
+        {"VFO A moved", [&] { r.st.setRx1FreqHz(k20); }},
+        {"VFO B moved", [&] { r.st.setVfoBHz(k40); }},
+        {"outputs off", [&] { r.st.setFilterBoardEnabled(false); }},
+        {"table edited", [&] { r.st.ocControl()->setTxMaskA(kRow40, 0x08); r.st.noteOcGridEdited(); }},
+    };
+    for (const int mode : {kCwu, kLsb}) {
+        for (size_t i = 0; i < ends.size(); ++i) {
+            const bool ring = i & 1;
+            const std::string in = name + ", " + ends[i].what + ", mode " + std::to_string(mode);
+            caseName = in.c_str();
+            r.mode(mode);
+            r.st.setOcAccessory(OcAccessory::N2adr);
+            splitAt(r, k40, k20);
+            spin(100);
+            r.radio.keyRf = 0;
+            bool &key = ring ? r.radio.dash : r.radio.jack;
+            key = true;
+            spin(200);
+            REFUSED(kFilterText);
+            press(r, Way::Mox);                       // it would give the key the PA
+            spin(150);
+            CHECK(!r.st.moxActive() && !r.radio.told.pa);
+            letGo(r, Way::Mox);
+            ends[i].now();
+            CHECK(!paBit());
+            REFUSED(kHeldText);
+            spin(400);
+            for (const Way way : {Way::Mox, Way::Tune, Way::Text}) {
+                if (way == Way::Text && mode != kCwu) continue;
+                press(r, way);
+                spin(100);
+                CHECK(!r.st.moxActive() && !r.st.tuneEnabled() && !r.st.cwKeyerBusy());
+                REFUSED(kKeyDownText);
+                letGo(r, way);
+            }
+            SAME(r.radio.keyRf, 0);
+            key = false;
+            spin(100);
+            CHECK(!paBit());                          // a paddle's gap is not yet a release
+            spin(400);
+            CHECK(paBit() && r.radio.told.pa);
+            REFUSED("");
+            key = true;
+            spin(200);
+            CHECK(r.radio.keyRf > 0);
+            key = false;
+            spin(700);
+        }
+    }
+    caseName = "filter-ends, over a disconnect";
+    // The link goes with the key held, and split is turned off before it is back.
+    r.mode(kCwu);
+    r.st.setOcAccessory(OcAccessory::N2adr);
+    splitAt(r, k40, k20);
+    r.radio.dash = true;
+    spin(200);
+    reconnect(r, false);
+    r.st.setSplitEnabled(false);
+    r.radio.keyRf = 0;
+    r.radio.frames = true;
+    spin(1500);
+    SAME(r.radio.keyRf, 0);
+    r.radio.dash = false;
+    spin(700);
+    CHECK(paBit());
+    SAME(pins.hotMoves(), 0);
+}
+
+// Sideband with split across bands, on the wire: MOX moves the pins itself, and has the
+// PA before its bit.  After it a key at the radio gets nothing.
+static void filterMox(Rig &r) {
+    r.radio.wire();
+    PinWatch pins(r);
+    r.st.setHwPttEnabled(true);
+    r.st.setOcAccessory(OcAccessory::N2adr);
+    r.mode(kUsb);
+    const std::string name = caseName;
+    double latest = -1e9;
+    for (const bool split : {false, true}) {
+        if (split) splitAt(r, k40, k20); else simplexAt(r, k20);
+        spin(500);
+        for (int i = 0; i < 24; ++i) {
+            const Way way = std::array{Way::Mox, Way::Tune, Way::TwoTone, Way::Vox, Way::Tci, Way::Foot}[size_t(i % 6)];
+            const std::string in = name + (split ? ", split, " : ", simplex, ") + nameOf(way);
+            caseName = in.c_str();
+            const int rx = split ? 0x44 : 0x48;
+            SAME(r.radio.pins, rx);
+            CHECK(r.radio.told.pa == !split);
+            const int before = pins.moves;
+            const double from = r.radio.ms;
+            bool bitFirst = false;                    // the pins move before the MOX bit
+            const auto order = QObject::connect(&r.st, &HL2Stream::ocBitsChanged, &r.st,
+                [&](int bits) { if (bits == 0x08 && lyra::wire::XmitBit) bitFirst = true; });
+            press(r, way);
+            spin(200 + i);                            // another place in the round each time
+            QObject::disconnect(order);
+            CHECK(r.st.moxActive() && r.radio.told.mox && r.radio.told.pa);
+            CHECK(!bitFirst);
+            SAME(r.radio.pins, 0x08);
+            SAME(pins.moves - before, 1);
+            CHECK(r.radio.rfDuring(50) > 0);
+            REFUSED("");
+            if (split) {
+                CHECK(r.radio.paOnMs > from && r.radio.paOnMs <= r.radio.moxOnMs);
+                latest = std::max(latest, r.radio.paOnMs - r.radio.moxOnMs);
+            }
+            CHECK(r.radio.pinsMs > from && r.radio.pinsMs - r.radio.moxOnMs < 30);   // RF comes 50 ms after it
+            letGo(r, way);
+            spin(200);
+            CHECK(!r.st.moxActive() && !r.radio.told.mox);
+            SAME(r.radio.pins, rx);
+            SAME(pins.moves - before, 2);
+            if (split) CHECK(!r.radio.told.pa && r.radio.paOffMs - r.radio.moxOffMs <= Radio::kDatagramMs);
+            CHECK(r.radio.pinsMs > r.radio.moxOffMs);
+            spin(100);
+        }
+    }
+    std::printf("info: the PA came on %.1f ms from the MOX bit at the latest\n", latest);
+    caseName = "filter-mox, key under MOX";
+    press(r, Way::Mox);
+    spin(200);
+    r.radio.key(true);                                // on the right filter: as ever
+    r.radio.keyRf = 0;
+    spin(100);
+    CHECK(r.radio.keyRf > 0);
+    letGo(r, Way::Mox);
+    spin(200);
+    CHECK(r.radio.keyRfMs - r.radio.moxOffMs <= Radio::kDatagramMs);
+    r.radio.keyRf = 0;
+    spin(300);
+    SAME(r.radio.keyRf, 0);
+    r.radio.key(false);
+    spin(400);
+    SAME(pins.hotMoves(), 0);
+}
+
+// The foot switch and MOX close behind each other: split across bands costs nothing.
+static void filterFoot(Rig &r) {
+    PinWatch pins(r);
+    r.st.setHwPttEnabled(true);
+    r.st.setOcAccessory(OcAccessory::N2adr);
+    r.mode(kLsb);
+    splitAt(r, k20, k40);
+    for (int i = 0; i < 4; ++i) {
+        spin(i * 60);
+        r.radio.foot = true;
+        spin(200);
+        CHECK(r.st.moxActive() && r.radio.rfDuring(50) > 0);
+        SAME(r.st.ocBits(), 0x04);
+        REFUSED("");
+        r.radio.foot = false;
+        spin(110);
+        CHECK(!r.st.moxActive());
+        press(r, i & 1 ? Way::Mox : Way::Vox);        // inside the 250 ms of its release
+        spin(100);
+        CHECK(r.st.moxActive());
+        REFUSED("");
+        letGo(r, Way::Mox);
+        spin(60);
+        CHECK(!paBit());
+        SAME(r.st.ocBits(), 0x48);
+    }
+    SAME(pins.hotMoves(), 0);
+}
+
+// While anything is on the air no change of the filters gets in.
+enum class On { Mox, Tune, Key, Text };
+static void filterChanges(Rig &r, On on) {
+    PinWatch pins(r);
+    lyra::ui::XvtrSlots xvtrs(&r.st, nullptr);
+    const std::string name = caseName;
+    auto &st = r.st;
+    auto *oc = st.ocControl();
+    const auto stored = [] {
+        QSettings s;
+        QString all;
+        for (const QString &k : s.allKeys())
+            if (k.contains("oc/") || k.contains("xvtr/") || k.endsWith("hw/filterBoard") || k.endsWith("splitEnabled")
+                || k.endsWith("vfoBHz") || k.endsWith("freqHz") || k.endsWith("rx2FreqHz"))
+                all += k + '=' + s.value(k).toString() + '\n';
+        return all;
+    };
+    const auto state = [&] {
+        QString s = QString("%1 %2 %3 %4 %5 %6 %7 ").arg(st.rx1FreqHz()).arg(st.vfoBHz()).arg(st.rx2FreqHz())
+            .arg(st.txFreqHz()).arg(st.splitEnabled()).arg(st.filterBoardEnabled()).arg(int(st.ocAccessory()));
+        for (int b = 0; b < oc->nRows(); ++b) s += QString("%1.%2 ").arg(oc->rxMaskA(b)).arg(oc->txMaskA(b));
+        for (int p = 0; p < 7; ++p) s += QString::number(oc->rxPinPa(0, p));
+        for (int i = 0; i < 4; ++i) s += QString("%1.%2 ").arg(xvtrs.slotEnabled(i)).arg(xvtrs.slotRfLoHz(i));
+        return s;
+    };
+    enum class At { Simplex, Same, Across };          // Same: split on one filter
+    struct Change { const char *what; At at; bool refused; std::function<void()> now; };
+    const auto slot = [&](double lo, double hi) { xvtrs.setSlot(3, true, "IF", lo, hi, 0, 0, false, false); };
+    const std::vector<Change> changes = {
+        {"VFO A off the band", At::Simplex, true, [&] { st.setRx1FreqHz(k40); }},
+        {"VFO A off the band, split", At::Same, true, [&] { st.setRx1FreqHz(k40); }},
+        {"VFO B off the band", At::Same, true, [&] { st.setVfoBHz(k40); }},
+        {"RX2 off the band", At::Same, true, [&] { st.setRx2FreqHz(k40); }},
+        {"split on to another band", At::Simplex, true, [&] { st.setSplitEnabled(true); }},
+        {"split off", At::Across, true, [&] { st.setSplitEnabled(false); }},
+        {"VFO A to the other band", At::Across, true, [&] { st.setRx1FreqHz(k20); }},
+        {"outputs off", At::Simplex, true, [&] { st.setFilterBoardEnabled(false); }},
+        {"accessory off", At::Simplex, true, [&] { st.setOcAccessory(OcAccessory::Off); }},
+        {"Yaesu table", At::Simplex, true, [&] { st.stampOcYaesuExample(); }},
+        {"receive row edited", At::Simplex, true, [&] { oc->setRxMaskA(kRow20, 0x41); st.noteOcGridEdited(); }},
+        {"transmit row edited", At::Simplex, true, [&] { oc->setTxMaskA(kRow20, 0x01); st.noteOcGridEdited(); }},
+        {"pin action", At::Simplex, true, [&] { oc->setRxPinPa(0, 4, true); st.applyOcEdit(); }},
+        {"table cleared", At::Simplex, true, [&] {
+            for (int b = 0; b < oc->nRows(); ++b) { oc->setRxMaskA(b, 0); oc->setTxMaskA(b, 0); }
+            st.setOcAccessory(OcAccessory::Custom);
+            st.applyOcEdit();
+        }},
+        {"transverter slot over the band", At::Simplex, true, [&] { slot(14000000, 14350000); }},
+        // These leave the pins where they are.
+        {"VFO A in the band", At::Simplex, false, [&] { st.setRx1FreqHz(k20 + 5000); }},
+        {"VFO A in the filter, split", At::Same, false, [&] { st.setRx1FreqHz(k20 + 5000); }},
+        {"VFO B in the band", At::Same, false, [&] { st.setVfoBHz(14070000); }},
+        {"another band's row", At::Simplex, false, [&] { oc->setTxMaskA(kRow80, 0x03); st.noteOcGridEdited(); }},
+        {"the table there is", At::Simplex, false, [&] { st.setOcAccessory(OcAccessory::Custom); }},
+        {"a slot elsewhere", At::Simplex, false, [&] { slot(222000000, 225000000); }},
+    };
+    const bool cw = on == On::Key || on == On::Text;
+    for (const auto &c : changes) {
+        if (cw && c.at == At::Across) continue;   // held back there
+        const std::string in = name + ", " + c.what;
+        caseName = in.c_str();
+        r.mode(cw ? kCwu : kUsb);
+        xvtrs.setSlot(3, false, "4", 0, 0, 0, 0, false, false);
+        st.setSubEnabled(false);
+        for (int p = 1; p <= 7; ++p) oc->setRxPinPa(0, p, false);
+        st.setOcAccessory(OcAccessory::N2adr);
+        simplexAt(r, c.at == At::Across ? k40 : k20);
+        st.setVfoBHz(c.at == At::Same ? 14060000 : c.at == At::Across ? k20 : k40);
+        st.setRx2FreqHz(st.vfoBHz());
+        if (c.at != At::Simplex) st.setSplitEnabled(true);
+        if (c.at == At::Same) st.setSubEnabled(true);
+        spin(200);                                    // past the wait for the filter
+        QString told;
+        const auto log = QObject::connect(&st, &HL2Stream::logLine, &st,
+            [&](const QString &l) { if (l.contains("refused")) told += l + '\n'; });
+        pins.hot = 0;
+        const QString was = state(), saved = stored();
+        if (on == On::Mox) press(r, Way::Mox);
+        else if (on == On::Tune) press(r, Way::Tune);
+        else if (on == On::Key) r.radio.keyByHand(20);
+        else sendText(r, 20);
+        // A key is known within a few ms, so also without the 50 ms look.
+        if (on == On::Key) pollOf(st).stop();
+        spin(on == On::Key ? 25 : 150);
+        c.now();
+        pollOf(st).start();
+        CHECK((state() == was) == c.refused);
+        CHECK((stored() == saved) == c.refused);
+        CHECK(told.isEmpty() == !c.refused);
+        REFUSED(c.refused ? kChangeText : "");
+        spin(150);
+        // A band jump also stops MOX and text, and a key in the KEY jack never.
+        if (c.refused && (on == On::Key || st.moxActive() || st.cwKeyerBusy())) REFUSED(kChangeText);
+        SAME(pins.hot, 0);
+        QObject::disconnect(log);
+        r.radio.key(false);
+        letGo(r, Way::Mox);
+        spin(1200);                                   // a refused band jump is told once in that time
+        CHECK(!st.txDisplayActive());
+        REFUSED("");
+        if (c.refused) {                          // on receive it is let in
+            CHECK(state() == was);
+            c.now();
+            CHECK(state() != was);
+        }
+    }
+    st.setXvtrSlots(nullptr);
+}
+
+// The operator is told of a refused change for as long as that is what to do about it.
+static void filterTold(Rig &r) {
+    auto &st = r.st;
+    lyra::ui::TciServer tci(nullptr, &st, nullptr, nullptr);   // never started: no socket
+    const auto line = [&](const char *s) {
+        QMetaObject::invokeMethod(&tci, "onTextMessage", Qt::DirectConnection, Q_ARG(QString, QString::fromLatin1(s)));
+    };
+    st.setOcAccessory(OcAccessory::N2adr);
+    const std::string name = caseName;
+
+    // The routes that ask before they move anything, and a TCI program.  The key in the
+    // KEY jack goes on through a refused jump.
+    struct Route { const char *what; bool split; std::function<void()> now; };
+    const std::vector<Route> routes = {
+        {"one-click jump", false, [&] { CHECK(st.txBlocksBandJump(k40)); }},
+        {"console's jump", false, [&] { CHECK(st.txBlocksJumpFrom(st.rx1FreqHz(), k40)); }},
+        {"console's jump, VFO B", true, [&] { CHECK(st.txBlocksJumpFrom(st.vfoBHz(), k40)); }},
+        {"TCI VFO A", false, [&] { line("vfo:0,0,7030000;"); }},
+        {"TCI VFO B", true, [&] { line("vfo:0,1,7030000;"); }},
+        {"TCI split", false, [&] { line("split_enable:0,true;"); }},
+    };
+    for (const auto &c : routes) {
+        const std::string in = name + ", " + c.what;
+        caseName = in.c_str();
+        r.mode(kCwu);
+        simplexAt(r, k20);
+        st.setVfoBHz(c.split ? 14060000 : k40);
+        if (c.split) st.setSplitEnabled(true);
+        spin(200);                                    // past the wait for the filter
+        r.radio.key(true);
+        spin(150);
+        c.now();
+        CHECK(st.rx1FreqHz() == k20 && st.txFreqHz() == (c.split ? 14060000 : k20));
+        REFUSED(kChangeText);
+        spin(600);
+        CHECK(r.radio.rfDuring(100) > 0);
+        REFUSED(kChangeText);
+        r.radio.key(false);
+        spin(700);
+        REFUSED("");
+    }
+    // RX2 alone moves no filter, and a jump on one filter switches none.
+    caseName = "filter-told, no filter";
+    simplexAt(r, k20);
+    st.setRx2FreqHz(14060000);
+    st.setSubEnabled(true);
+    r.radio.key(true);
+    spin(150);
+    CHECK(st.txBlocksBandJump(k40, true));
+    REFUSED("");
+    CHECK(st.txBlocksBandJump(k30));
+    REFUSED("");
+    r.radio.key(false);
+    spin(700);
+    st.setSubEnabled(false);
+
+    // On receive again it goes by itself, also where nothing polls the key line.
+    caseName = "filter-told, clears";
+    r.mode(kUsb);
+    st.setVfoBHz(k40);
+    for (const bool poll : {true, false}) {
+        press(r, Way::Mox);
+        spin(200);
+        if (!poll) pollOf(st).stop();
+        st.setSplitEnabled(true);
+        REFUSED(kChangeText);
+        spin(500);
+        REFUSED(kChangeText);
+        letGo(r, Way::Mox);
+        spin(150);
+        CHECK(!st.moxActive());
+        REFUSED("");
+        pollOf(st).start();
+    }
+    // What the operator was told of a lock, a held key or CW split stays in front.
+    caseName = "filter-told, behind another";
+    r.mode(kCwu);
+    splitAt(r, k40, k20);
+    press(r, Way::Mox);
+    spin(200);
+    st.setSplitEnabled(false);
+    REFUSED(kChangeText);
+    CHECK(!st.sendCw("E"));
+    REFUSED(kFilterText);
+    st.setSplitEnabled(false);
+    REFUSED(kFilterText);
+    letGo(r, Way::Mox);
+    spin(200);
+    REFUSED(kFilterText);
+    r.mode(kUsb);
+    press(r, Way::Mox);
+    spin(200);
+    st.setSplitEnabled(false);
+    REFUSED(kChangeText);
+    st.setTxEnabled(false);
+    press(r, Way::Mox);
+    REFUSED("TX is off. Turn it on to transmit.");
+    letGo(r, Way::Mox);
+    spin(200);
+    st.setTxEnabled(true);
+    REFUSED("");
+    // The link goes while it shows.
+    caseName = "filter-told, disconnect";
+    press(r, Way::Mox);
+    spin(200);
+    st.setSplitEnabled(false);
+    REFUSED(kChangeText);
+    st.close();
+    spin(200);
+    REFUSED("");
+}
+
+// CW's split text is about CW: outside it only a key in the KEY jack brings it up.
+static void filterLeaveCw(Rig &r) {
+    auto &st = r.st;
+    st.setOcAccessory(OcAccessory::N2adr);
+    st.setCwHangDelayMs(0);
+    r.mode(kCwu);
+    splitAt(r, k40, k20);
+    CHECK(!st.sendCw("E"));
+    REFUSED(kFilterText);
+    r.mode(kCwl);                                     // still CW
+    REFUSED(kFilterText);
+    for (const int mode : {kUsb, kLsb, kDigu}) {
+        r.mode(kCwu);
+        CHECK(!st.sendCw("E"));
+        REFUSED(kFilterText);
+        r.mode(mode);
+        REFUSED("");
+        spin(200);
+        REFUSED("");
+        st.cwTypeAhead("E");                          // no CW here: nothing was refused
+        st.cwQueueMessage("CQ ", "N0CALL", "");
+        st.cwCorrectCallsign("N0CALL");
+        st.sendCw("E");
+        REFUSED("");
+        st.setVfoBHz(k17);                            // from one mismatch to another
+        st.setVfoBHz(k20);
+        press(r, Way::Mox);
+        spin(150);
+        CHECK(st.moxActive());
+        REFUSED("");
+        letGo(r, Way::Mox);
+        spin(150);
+        REFUSED("");
+        r.radio.key(true);
+        SAME(r.radio.rfDuring(150), 0);
+        REFUSED(kFilterText);
+        r.radio.key(false);
+        spin(kUpMs);
+        REFUSED(kFilterText);
+    }
+    // Another lock's text stays.
+    r.mode(kCwu);
+    st.setTxEnabled(false);
+    st.sendCw("E");
+    REFUSED("TX is off. Turn it on to transmit.");
+    r.mode(kUsb);
+    REFUSED("TX is off. Turn it on to transmit.");
+}
+
+// The pins take their turn on the way to the radio, one of them can be lost, and then a
+// relay moves.  Until that is over nothing at the radio keys: not the KEY jack, and text
+// waits.  MOX doesn't, as it waits for them itself.  The pins move as split ends, or with
+// VFO A alone.
+static void filterSettle(Rig &r, bool split) {
+    r.radio.wire();
+    auto &st = r.st;
+    auto &radio = r.radio;
+    st.setOcAccessory(OcAccessory::N2adr);
+    st.setCwHangDelayMs(0);
+    st.setCwKeyerSpeedWpm(40);
+    st.setHwPttEnabled(true);
+    const std::string name = caseName;
+    {
+        const auto in = [&](const char *what) {
+            static std::string s;
+            s = name + ", " + what;
+            caseName = s.c_str();
+        };
+        const auto before = [&](int mode, int i) {
+            r.mode(mode);
+            if (split) splitAt(r, k40, k20); else simplexAt(r, k40);
+            spin(400 + i);
+            SAME(radio.pins, 0x44);
+            CHECK(radio.told.pa == !split);
+            radio.relayRf = radio.hotPins = radio.mutedText = 0;
+        };
+        in("no key");
+        for (int i = 0; i < 16; ++i) {
+            before(kCwu, i);
+            radio.losePins = i & 1;
+            st.setRx1FreqHz(k20);
+            spin(250);
+            SAME(radio.pins, 0x48);
+            CHECK(!radio.paAtPins && radio.told.pa && radio.paOnMs - radio.pinsMs >= Radio::kRelayMs);
+            CHECK(!radio.losePins);
+            REFUSED("");
+        }
+        in("a key closes");
+        for (int i = 0; i < 10; ++i) {
+            before(kCwu, i);
+            st.setRx1FreqHz(k20);
+            spin(4 + 5 * i);                          // after the datagram with the PA off
+            bool &key = i & 1 ? radio.dash : radio.jack;
+            key = true;
+            SAME(radio.rfDuring(400), 0);             // not from the middle on, either
+            REFUSED(kHeldText);
+            press(r, Way::Mox);                       // it would give the key the PA
+            spin(100);
+            CHECK(!st.moxActive());
+            letGo(r, Way::Mox);
+            SAME(radio.rf, 0);
+            key = false;
+            spin(kUpMs + 100);
+            REFUSED("");
+            CHECK(radio.told.pa);
+            key = true;
+            CHECK(radio.rfDuring(150) > 0);
+            key = false;
+            spin(600);
+            SAME(radio.relayRf + radio.hotPins, 0);
+        }
+        in("MOX at once with a key that closed");
+        before(kUsb, 0);
+        st.setRx1FreqHz(k20);
+        spin(10);
+        radio.key(true);
+        spin(15);
+        press(r, Way::Mox);
+        SAME(radio.rfDuring(200), 0);
+        CHECK(!st.moxActive());
+        letGo(r, Way::Mox);
+        radio.key(false);
+        spin(700);
+        in("text");
+        const std::vector<std::function<void()>> ways = {
+            [&] { st.sendCw("PARIS"); }, [&] { st.cwTypeAhead("PARIS"); }, [&] { st.cwQueueMessage("PA", "RI", "S"); }};
+        int whole = 0;
+        for (int i = 0; i < 9; ++i) {
+            before(kCwu, i);
+            if (!i) {                                 // what all of it is, with nothing in the way
+                simplexAt(r, k20);
+                spin(500);
+                radio.relayRf = 0;
+                st.sendCw("PARIS");
+                whole = radio.rfDuring(2100);
+                before(kCwu, i);
+            }
+            st.setRx1FreqHz(k20);
+            if (i >= 6) spin(20);
+            ways[size_t(i % 3)]();
+            REFUSED("");
+            CHECK(radio.rfDuring(300) > 0);           // and soon
+            spin(1900);
+            SAME(radio.mutedText, 0);
+            SAME(radio.relayRf + radio.hotPins, 0);
+            CHECK(!st.cwKeyerBusy());
+        }
+        const int from = radio.rfSamples;
+        before(kCwu, 0);
+        st.setRx1FreqHz(k20);
+        st.sendCw("PARIS");
+        spin(2200);
+        std::printf("info: %d cycles of RF, whole %d\n", radio.rfSamples - from, whole);
+        CHECK(std::abs(radio.rfSamples - from - whole) <= whole / 10);   // mutedText has the first dit
+        before(kCwu, 0);                              // stopped while it waits
+        st.setRx1FreqHz(k20);
+        st.sendCw("PARIS");
+        spin(5);
+        st.abortCw();
+        SAME(radio.rfDuring(400), 0);
+        CHECK(!st.cwKeyerBusy());
+        in("an element from elsewhere");
+        before(kCwu, 0);
+        st.setRx1FreqHz(k20);
+        spin(10);
+        st.applyRemoteCw(true, true);
+        SAME(radio.rfDuring(250), 0);
+        st.applyRemoteCw(false, false);
+        spin(20);
+        st.applyRemoteCw(true, true);
+        CHECK(radio.rfDuring(60) > 0);
+        st.applyRemoteCw(false, false);
+        spin(500);
+        // MOX and all that comes through it, at once and as fast as ever.
+        for (int i = 0; i < 18; ++i) {
+            const Way way = std::array{Way::Mox, Way::Tune, Way::Vox, Way::Tci, Way::Foot, Way::Mox}[size_t(i % 6)];
+            in(nameOf(way));
+            before(kUsb, i);
+            if (i % 6 == 5) {                         // just after the foot switch
+                radio.foot = true;
+                spin(150);
+                radio.foot = false;
+                spin(split ? 300 : 100);              // as split ends, it still counts as a key
+                radio.relayRf = radio.hotPins = 0;
+            }
+            st.setRx1FreqHz(k20);
+            if (i >= 6) spin(5 * (i % 6) + 5);
+            const double at = radio.ms;
+            press(r, way);
+            while (!st.moxActive() && radio.ms - at < 400) spin(1);
+            CHECK(radio.ms - at < (way == Way::Foot ? 170 : 110));   // 15 + 50 ms, and the switch's 50
+            CHECK(radio.told.mox && radio.told.pa && radio.paOnMs <= radio.moxOnMs);
+            SAME(radio.pins, 0x08);
+            REFUSED("");
+            spin(150);                                // past the wait
+            CHECK(st.moxActive() && radio.told.pa);
+            letGo(r, way);
+            spin(200);
+            CHECK(!st.moxActive() && radio.told.pa);  // one frequency: the PA is there
+            REFUSED("");
+        }
+    }
+    // The line stays high through a long CW hang: that is no held key.
+    const std::string hang = name + ", hang";
+    caseName = hang.c_str();
+    st.setCwHangDelayMs(900);
+    radio.hangMs = 900;
+    r.mode(kCwu);
+    simplexAt(r, k40);
+    spin(500);
+    radio.keyByHand(25);
+    spin(800);
+    radio.key(false);
+    spin(650);                                        // the band can change again
+    st.setRx1FreqHz(k20);
+    CHECK(st.rx1FreqHz() == k20);
+    for (int i = 0; i < 20; ++i) { spin(10); REFUSED(""); }
+    CHECK(radio.told.pa);
+}
+
+// MOX moves the pins itself, and lifts a hold.  Not before its own bit goes out: a key
+// that closes until then would be on the air through a relay that is moving.
+static void filterMoxGap(Rig &r, bool split) {
+    r.radio.wire();
+    auto &st = r.st;
+    auto &radio = r.radio;
+    st.setOcAccessory(OcAccessory::N2adr);
+    st.setCwHangDelayMs(0);
+    const std::string name = caseName;
+    std::string in;
+    for (const bool cancel : {false, true}) {
+        in = name + (cancel ? ", cancelled" : "");
+        caseName = in.c_str();
+        int gaps = 0;
+        for (int i = 0; i < 28; ++i) {
+            r.mode(kUsb);
+            if (split) splitAt(r, k40, k20); else simplexAt(r, k40);
+            spin(300 + i);
+            // 5 ms after VFO A moved, or as the wait for that is about to end.
+            if (!split) {
+                st.setRx1FreqHz(k20);
+                spin(i < 8 ? 5 : 40 + 3 * (i - 8));
+            }
+            const bool held = !radio.told.pa && !paBit();         // and it isn't on its way
+            radio.aloneRf = 0;
+            press(r, i & 1 ? Way::Tune : Way::Mox);
+            spin(1 + i % 10);
+            bool &key = i & 2 ? radio.dash : radio.jack;
+            if (!radio.told.mox) { key = true; gaps += held; }
+            if (cancel) {
+                spin(1);
+                if (radio.told.mox) { key = false; letGo(r, Way::Mox); st.setTuneEnabled(false); spin(700); continue; }
+                st.requestMox(false);
+                st.setTuneEnabled(false);
+                if (held) SAME(radio.rfDuring(300), 0);
+                if (held) CHECK(!radio.told.mox && !radio.told.pa);
+            } else {
+                spin(100);
+                CHECK(st.moxActive() && radio.told.mox && radio.told.pa);
+                CHECK(radio.paOnMs <= radio.moxOnMs);
+            }
+            if (held) SAME(radio.aloneRf, 0);
+            key = false;
+            if (!cancel) spin(20);
+            letGo(r, Way::Mox);
+            st.setTuneEnabled(false);
+            spin(700);
+            CHECK(!st.moxActive() && radio.told.pa == !split);   // no hold is left, or lost
+            SAME(radio.pins, split ? 0x44 : 0x48);
+            REFUSED(split && cancel ? kFilterText : "");         // the key was pressed there
+        }
+        CHECK(gaps >= 12);
+    }
+}
+
+// As fast as ever, and with the PA from the first RF.
+static void filterMoxTime(Rig &r) {
+    r.radio.wire();
+    auto &st = r.st;
+    auto &radio = r.radio;
+    st.setOcAccessory(OcAccessory::N2adr);
+    const std::string name = caseName;
+    std::string in;
+    for (const char *what : {"one frequency", "after a band change", "split"}) {
+        for (const Way way : {Way::Mox, Way::Tune, Way::Vox, Way::Tci, Way::Foot}) {
+            in = name + ", " + what + ", " + nameOf(way);
+            caseName = in.c_str();
+            st.setHwPttEnabled(way == Way::Foot);
+            double bit = 0, active = 0;
+            for (int i = 0; i < 4; ++i) {
+                r.mode(kUsb);
+                if (*what == 's') splitAt(r, k40, k20); else simplexAt(r, *what == 'o' ? k20 : k40);
+                spin(400 + 7 * i);
+                if (*what == 'a') { st.setRx1FreqHz(k20); spin(5); }
+                double asked = -1;
+                const auto pulse = QObject::connect(&st, &HL2Stream::moxIntentPulse, &st, [&] { asked = radio.ms; });
+                press(r, way);
+                while (!st.moxActive() && radio.ms - radio.moxOnMs > -1 && asked != -2) {
+                    spin(1);
+                    if (asked > 0 && radio.ms - asked > 300) asked = -2;
+                }
+                QObject::disconnect(pulse);
+                CHECK(st.moxActive());
+                bit += (radio.moxOnMs - asked) / 4;
+                active += (radio.ms - asked) / 4;
+                CHECK(radio.rfOnMs >= radio.moxOnMs && radio.rfOnMs - radio.moxOnMs < 1);
+                CHECK(radio.paOnMs <= radio.moxOnMs && radio.rf);
+                SAME(radio.pins, 0x08);
+                letGo(r, way);
+                st.setTuneEnabled(false);
+                spin(300);
+            }
+            std::printf("time: %s: MOX bit %.1f ms, active %.1f ms\n", in.c_str(), bit, active);
+            CHECK(bit < 25 && active < 80);
+        }
+    }
+    st.setHwPttEnabled(false);
+}
+
+// A key-down that is called off on its way.  In split across filters the PA goes before
+// the pins do.
+static void filterCancel(Rig &r) {
+    r.radio.wire();
+    r.st.setOcAccessory(OcAccessory::N2adr);
+    r.mode(kUsb);
+    splitAt(r, k40, k20);
+    spin(300);
+    const std::string name = caseName;
+    int moved = 0;
+    for (const bool late : {false, true}) {           // in mox_delay, or in rf_delay
+        const std::string in = name + (late ? ", rf_delay" : ", mox_delay");
+        caseName = in.c_str();
+        for (int i = 0; i < 30; ++i) {
+            spin(200 + i);
+            CHECK(!r.radio.told.pa);
+            r.radio.paAtPins = false;
+            const double from = r.radio.ms;
+            r.st.requestMox(true);
+            spin(late ? 25 + i % 20 : 8 + i % 5);
+            r.st.requestMox(false);
+            bool wrong = false;                       // the PA with the receive row, for a key to use
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < 150) {
+                spin(1);
+                if (r.radio.told.pa && !r.radio.told.mox && r.radio.pins == 0x44 && r.radio.pinsMs > from) wrong = true;
+            }
+            if (r.radio.pinsMs > from && r.radio.pins == 0x44) ++moved;
+            CHECK(!wrong);
+            CHECK(!r.radio.told.pa && !r.st.moxActive() && r.st.ocBits() == 0x44);
+        }
+    }
+    CHECK(moved > 10);
+    // And at the source: the hold is back before the pins are.
+    caseName = "filter-cancel, order";
+    int withPa = 0;
+    const auto link = QObject::connect(&r.st, &HL2Stream::ocBitsChanged, &r.st, [&](int bits) {
+        if (bits == 0x44 && paBit()) ++withPa; });
+    for (const int after : {0, 5, 10, 25, 50, 200}) {
+        r.st.requestMox(true);
+        spin(after);
+        r.st.requestMox(false);
+        spin(200);
+        SAME(r.st.ocBits(), 0x44);
+    }
+    QObject::disconnect(link);
+    SAME(withPa, 0);
+}
+
+// The pins that MOX moves back need their time as well, and the first ones after START.
+static void filterBack(Rig &r) {
+    r.radio.wire();
+    auto &st = r.st;
+    auto &radio = r.radio;
+    st.setOcAccessory(OcAccessory::N2adr);
+    const std::string name = caseName;
+    std::string in;
+    for (const bool cancel : {false, true}) {         // split ends as soon as it may
+        in = name + (cancel ? ", cancelled" : ", MOX off");
+        caseName = in.c_str();
+        for (int i = 0; i < 16; ++i) {
+            r.mode(kUsb);
+            splitAt(r, k40, k20);
+            spin(300 + i);
+            st.requestMox(true);
+            spin(cancel ? 5 : 150);
+            st.requestMox(false);
+            QElapsedTimer t; t.start();
+            while (st.splitEnabled() && t.elapsed() < 200) { spin(1); st.setSplitEnabled(false); }
+            spin(1 + i);
+            const bool press = i & 1;
+            radio.relayRf = radio.hotPins = 0;
+            radio.key(press);
+            spin(250);
+            SAME(radio.pins, 0x44);
+            CHECK(!radio.paAtPins);
+            SAME(radio.relayRf + radio.hotPins, 0);
+            CHECK(radio.told.pa == !press);
+            radio.key(false);
+            spin(450);
+            CHECK(radio.told.pa);
+            CHECK(!st.moxActive());
+        }
+    }
+    r.mode(kCwu);
+    for (int i = 0; i < 16; ++i) {
+        caseName = "filter-back, connect";
+        simplexAt(r, k20);
+        spin(200);
+        st.close();
+        radio.pins = 0x44;                            // as another program left them
+        radio.told.pa = true;
+        radio.relayRf = radio.hotPins = 0;
+        radio.paOnMs = -1e9;
+        runningOf(st) = true;
+        CHECK(startRadioOf(st, [] { return true; }));
+        pollOf(st).start();
+        spin(1 + 3 * i);
+        const bool press = i & 1;
+        radio.key(press);
+        spin(300);
+        SAME(radio.pins, 0x48);
+        SAME(radio.relayRf + radio.hotPins, 0);
+        CHECK(!radio.paAtPins);
+        CHECK(radio.told.pa == !press);
+        radio.key(false);
+        spin(press ? 1200 : 450);                      // so long until the line counts
+        CHECK(radio.told.pa);
+        radio.key(true);
+        CHECK(radio.rfDuring(100) > 0);
+        radio.key(false);
+        spin(700);
+    }
+}
+
+// What asks first, and what a memory or a chip does then: all of it or nothing.
+static void filterRecall(Rig &r) {
+    auto &st = r.st;
+    st.setOcAccessory(OcAccessory::N2adr);
+    lyra::ui::XvtrSlots xvtrs(&st, nullptr);
+    lyra::ui::MemoryStore memories(nullptr, &st);
+    memories.clearAll();
+    lyra::ui::MemoryStore::Preset p;
+    p.name = "40";
+    p.freq = k40;
+    p.offsetHz = 100000;
+    p.ctcssToneHz = 100;
+    CHECK(memories.addPreset(p));
+    p.name = "shift";                                 // in the band, but its transmit side isn't
+    p.freq = k20 + 1000;
+    p.offsetHz = int(k40) - int(k20);
+    CHECK(memories.addPreset(p));
+    xvtrs.setSlot(2, true, "2 m", 144000000, 148000000, 116000000, 0, false, false);
+    const auto slotKeys = [] {                           // tuning one stores where it was
+        QSettings q;
+        QString all;
+        for (const QString &k : q.allKeys()) if (k.contains("xvtr")) all += k + '=' + q.value(k).toString() + '\n';
+        return all;
+    };
+    const QString stored = slotKeys();
+    CHECK(!stored.isEmpty());
+    int going = 0;
+    QObject::connect(&memories, &lyra::ui::MemoryStore::aboutToTune, &st, [&] { ++going; });
+    QObject::connect(&xvtrs, &lyra::ui::XvtrSlots::aboutToTune, &st, [&] { ++going; });
+    r.mode(kUsb);
+    const auto same = [&](quint32 a) {
+        CHECK(st.rx1FreqHz() == a && !st.splitEnabled() && !st.rptActive() && !st.ctcssEnabled());
+        SAME(going, 0);
+        CHECK(slotKeys() == stored);
+    };
+    // On its way to the air nothing shows TX yet, but the pins have moved.
+    caseName = "filter-recall, key-down";
+    simplexAt(r, k20);
+    st.setVfoBHz(k20);
+    for (int i = 0; i < 3; ++i) {
+        spin(150);
+        st.requestMox(true);
+        CHECK(!st.txDisplayActive());
+        if (i == 0) CHECK(st.txBlocksBandJump(k40));
+        if (i == 0) CHECK(st.txBlocksJumpFrom(st.rx1FreqHz(), k40));
+        if (i == 1) memories.recall(0);
+        if (i == 2) xvtrs.tune(2);
+        same(k20);
+        REFUSED(kChangeText);
+        st.requestMox(false);
+    }
+    spin(200);
+    CHECK(!st.txBlocksBandJump(k40));                 // on receive
+    st.setSplitEnabled(true);
+    st.requestMox(true);
+    CHECK(st.txBlocksVfoBJump(k40));
+    CHECK(!st.txBlocksVfoBJump(14060000));
+    st.requestMox(false);
+    spin(200);
+    st.setSplitEnabled(false);
+    // Split on is refused in the middle of a recall: no repeater flag without split.
+    caseName = "filter-recall, repeater";
+    st.requestMox(true);
+    spin(200);
+    memories.recall(1);
+    same(k20);                                        // nor VFO A's move or the tone
+    REFUSED(kChangeText);
+    CHECK(st.moxActive());                            // no band jump: MOX goes on
+    st.setRptActive(true);
+    CHECK(!st.rptActive());
+    st.requestMox(false);
+    spin(200);
+    REFUSED("");
+    // All of a memory or nothing of it, from where it is asked for, and by its parts.
+    struct Ask { const char *what; quint32 a, b; bool split; quint32 to; int shift; bool taken; };
+    const std::vector<Ask> asks = {
+        {"one filter", k20, k20, false, k20 + 2000, 10000, true},
+        {"plain", k20, k20, false, k20 + 2000, 0, true},
+        {"shift on another filter", k20, k20, false, k20 + 2000, int(k40) - int(k20), false},
+        {"plain, from split across", k20, k40, true, k20 + 2000, 0, false},
+        {"plain, from split in the band", k20, 14060000, true, k20 + 2000, 0, true},
+        {"the same split across", k20, k40, true, k20 + 2000, int(k40) - int(k20) - 1000, true},
+        {"VFO A on another filter", k40, k20, true, k20 + 2000, 10000, false},
+        {"shift to another band, one filter", k20, 14060000, true, k20 + 2000, int(k30) - int(k20), false},
+    };
+    for (const bool early : {false, true}) {
+        for (const Ask &a : asks) {
+            const std::string in = std::string("filter-recall, ") + a.what + (early ? ", key-down" : ", on the air");
+            caseName = in.c_str();
+            splitAt(r, a.a, a.b);
+            st.setSplitEnabled(a.split);
+            st.setCtcssToneHz(88.5);
+            st.setCtcssEnabled(false);
+            memories.clearAll();
+            p.freq = a.to;
+            p.offsetHz = a.shift;
+            p.ctcssToneHz = 100;
+            CHECK(memories.addPreset(p));
+            spin(200);
+            const auto state = [&] {
+                return QString("%1 %2 %3 %4 %5 %6").arg(st.rx1FreqHz()).arg(st.vfoBHz()).arg(st.splitEnabled())
+                    .arg(st.rptActive()).arg(st.ctcssEnabled()).arg(st.ctcssToneHz());
+            };
+            st.requestMox(true);
+            if (!early) spin(200);
+            const QString was = state();
+            const auto all = [&] {
+                return QString("%1 %2 %3 %4 1 100").arg(a.to).arg(a.shift ? a.to + a.shift : st.vfoBHz())
+                    .arg(a.shift != 0).arg(a.shift != 0);
+            };
+            // Before it is on the air a jump inside one filter isn't refused.
+            const bool taken = a.taken || (early && !strcmp(a.what, "shift to another band, one filter"));
+            going = 0;
+            memories.recall(0);
+            SAME(going, taken);
+            CHECK(state() == (taken ? all() : was));
+            if (state() != (taken ? all() : was)) std::printf("info: %s\n", state().toUtf8().constData());
+            st.requestMox(false);
+            spin(200);
+            memories.recall(0);                       // on receive all of it
+            CHECK(state() == all());
+        }
+    }
+    caseName = "filter-recall, end";
+    st.setSplitEnabled(false);
+    CHECK(!st.rptActive());
+    st.setXvtrSlots(nullptr);
+}
+
+// The same where the key line always reads high: only the tip shows a press.
+static void filterStuck(Rig &r) {
+    r.st.setOcAccessory(OcAccessory::N2adr);
+    for (const int mode : {kCwu, kUsb}) {
+        r.mode(mode);
+        splitAt(r, k40, k20);
+        spin(200);
+        REFUSED("");
+        r.radio.key(true);
+        SAME(r.radio.rfDuring(200), 0);
+        REFUSED(kFilterText);
+        r.radio.key(false);
+        spin(kUpMs);
+        r.st.setSplitEnabled(false);
+        REFUSED("");
+        CHECK(paBit());
+        r.st.setTxEnabled(false);
+        spin(200);
+        REFUSED("");
+        r.radio.key(true);
+        SAME(r.radio.rfDuring(200), 0);
+        REFUSED("TX is off. Turn it on to transmit.");
+        r.radio.key(false);
+        spin(kUpMs);
+        r.st.setTxEnabled(true);
+        REFUSED("");
+    }
+}
+
+// What gets past that waits: the pins move once nothing is on the air.
+static void filterLater(Rig &r) {
+    PinWatch pins(r);
+    r.st.setOcAccessory(OcAccessory::N2adr);
+    caseName = "filter-later, dial under MOX";
+    r.mode(kUsb);
+    simplexAt(r, k20);
+    press(r, Way::Mox);
+    spin(200);
+    SAME(r.st.ocBits(), 0x08);
+    r.st.setRx1FreqHz(k20 + 1000);                    // the receive row's high pass stays off
+    CHECK(r.st.rx1FreqHz() == k20 + 1000);
+    SAME(r.st.ocBits(), 0x08);
+    int shown = 0;                                    // a refused change is taken off the page again
+    const auto page = QObject::connect(&r.st, &HL2Stream::ocAccessoryChanged, &r.st, [&] { ++shown; });
+    r.st.setOcAccessory(OcAccessory::Off);
+    SAME(shown, 1);
+    r.st.setFilterBoardEnabled(false);
+    SAME(shown, 2);
+    r.st.ocControl()->setTxMaskA(kRow20, 0x01);
+    r.st.noteOcGridEdited();
+    SAME(shown, 3);
+    QObject::disconnect(page);
+    CHECK(r.st.ocAccessory() == OcAccessory::N2adr && r.st.filterBoardEnabled());
+    letGo(r, Way::Mox);
+    spin(200);
+    SAME(r.st.ocBits(), 0x48);
+
+    // Another radio's table, which asks nobody: its outputs are off.
+    int rig = 0;
+    const auto other = [&] { r.st.setTxCalRigId(QString("no-such-radio-%1").arg(++rig)); };
+    for (const On on : {On::Mox, On::Key, On::Text}) {
+        const std::string in = std::string("filter-later, ") + (on == On::Mox ? "MOX" : on == On::Key ? "KEY jack" : "text");
+        caseName = in.c_str();
+        r.mode(on == On::Mox ? kUsb : kCwu);
+        r.st.setOcAccessory(OcAccessory::N2adr);
+        spin(200);                                    // past the wait for the filter
+        const int before = pins.moves;
+        if (on == On::Mox) press(r, Way::Mox);
+        else if (on == On::Key) r.radio.key(true);
+        else sendText(r, 20);
+        spin(200);
+        const int keyed = on == On::Mox ? 0x08 : 0x48;
+        SAME(r.st.ocBits(), keyed);
+        other();
+        CHECK(!r.st.filterBoardEnabled());
+        SAME(r.st.ocBits(), keyed);
+        CHECK(r.radio.rfDuring(600) > 0);
+        SAME(r.st.ocBits(), keyed);
+        r.radio.key(false);
+        letGo(r, Way::Mox);
+        spin(400);
+        SAME(r.st.ocBits(), 0);
+        SAME(pins.moves - before, on == On::Mox ? 2 : 1);
+        spin(400);
+    }
+    caseName = "filter-later, over a disconnect";
+    r.mode(kCwu);
+    r.st.setOcAccessory(OcAccessory::N2adr);
+    spin(200);
+    r.radio.key(true);
+    spin(200);
+    other();
+    SAME(r.st.ocBits(), 0x48);
+    r.radio.key(false);
+    r.st.close();
+    r.radio.frames = false;
+    runningOf(r.st) = true;
+    CHECK(startRadioOf(r.st, [] { return true; }));
+    SAME(lyra::wire::prn->oc_output, 0);
+    SAME(pins.hotMoves(), 0);
+}
+
+// One frequency: CW, MOX and Tune as they always were.
+static void filterOneFrequency(Rig &r) {
+    PinWatch pins(r);
+    for (const OcAccessory board : {OcAccessory::N2adr, OcAccessory::Off}) {
+        const bool on = board == OcAccessory::N2adr;
+        r.st.setOcAccessory(board);
+        for (const quint32 hz : {k40, k20, k17}) {
+            simplexAt(r, hz);
+            const int rx = !on ? 0 : hz == k40 ? 0x44 : hz == k20 ? 0x48 : 0x50;
+            SAME(r.st.ocBits(), rx);
+            r.mode(kCwu);
+            cwHeldBack(r, false);
+            SAME(r.st.ocBits(), rx);
+            r.mode(kUsb);
+            for (const Way way : {Way::Mox, Way::Tune}) {
+                press(r, way);
+                spin(150);
+                CHECK(r.st.moxActive() && paBit() && r.radio.rfDuring(50) > 0);
+                SAME(r.st.ocBits(), rx & 0x3f);
+                letGo(r, way);
+                spin(150);
+                SAME(r.st.ocBits(), rx);
+                CHECK(paBit());
+            }
+        }
+    }
+    SAME(pins.hotMoves(), 0);
+}
+
+// Split across bands saved from last time: held from the first frame on.
+static void filterSaved(Rig &r) {
+    CHECK(r.st.splitEnabled() && r.st.rx1FreqHz() == k40 && r.st.txFreqHz() == k20);
+    r.radio.tick.stop();
+    r.st.setOcAccessory(OcAccessory::N2adr);
+    lyra::wire::ApolloTuner = 0x08;                   // whatever was there before
+    int frames = 0, withPa = 0;
+    wireOut = [&](const std::uint8_t *p) {
+        for (int half = 0; half < 2; ++half) {
+            const std::uint8_t *cc = p + 512 * half + 3;
+            if (((cc[0] >> 1) & 0x3f) == 0x09) { ++frames; if (cc[2] & 0x08) ++withPa; }
+        }
+    };
+    CHECK(startRadioOf(r.st, [] { return true; }));
+    wireOut = {};
+    CHECK(frames > 2);
+    SAME(withPa, 0);
+}
+
+// On Protocol 2 all CW goes through MOX, which moves the pins itself.
+static void filterP2(Rig &r) {
+    r.st.setOcAccessory(OcAccessory::N2adr);
+    splitAt(r, k40, k20);
+    r.mode(kCwu);
+    CHECK(!paBit());
+    r.radio.tick.stop();
+    r.st.setP2DrivePath(true);
+    r.st.setP2CwHost(true);
+    CHECK(paBit());
+    CHECK(r.st.sendCw("PARIS PARIS"));
+    REFUSED("");
+    spin(300);
+    CHECK(r.st.moxActive());
+    SAME(r.st.ocBits(), 0x08);
+    r.st.abortCw();
+    spin(400);
+    r.st.setP2CwHost(false);
+    r.st.setP2DrivePath(false);
+    CHECK(!paBit());
+}
+
+// ---- The gaps between messages --------------------------------------------
+
+// The up and down edges of `text` from the first mark on, by the standard: a dit is
+// 1200/wpm ms, a dah three, 1 between marks, 3 between letters, 7 between words, and
+// |SK| runs together as one letter.
+static std::vector<double> edgesOf(const std::string &text, int wpm) {
+    static const std::vector<std::pair<char, const char *>> table = {
+        {'A', ".-"}, {'B', "-..."}, {'C', "-.-."}, {'D', "-.."}, {'E', "."}, {'I', ".."}, {'K', "-.-"},
+        {'L', ".-.."}, {'N', "-."}, {'P', ".--."}, {'Q', "--.-"}, {'R', ".-."}, {'S', "..."}, {'T', "-"},
+        {'U', "..-"}, {'0', "-----"}, {'5', "....."}, {'9', "----."}};
+    const double dit = 1200.0 / wpm;
+    std::vector<double> edges;
+    double at = 0;
+    int gap = 0;
+    bool together = false;
+    for (const char ch : text) {
+        if (ch == ' ') { gap = 7; continue; }
+        if (ch == '|') { together = !together; if (!together) gap = 3; continue; }
+        const auto row = std::find_if(table.begin(), table.end(), [ch](const auto &t) { return t.first == ch; });
+        if (row == table.end()) { std::printf("no morse here for %c\n", ch); std::exit(2); }
+        for (const char *m = row->second; *m; ++m) {
+            if (!edges.empty()) at += gap * dit;
+            edges.push_back(at);
+            at += (*m == '-' ? 3 : 1) * dit;
+            edges.push_back(at);
+            gap = 1;
+        }
+        gap = together ? 1 : 3;
+    }
+    return edges;
+}
+
+#define KEYED(e, text, wpm) do { ++checks; if (!keyedAs(e, text, wpm)) { \
+    std::printf("FAIL [%s] line %d  not '%s' at %d wpm\n", caseName, __LINE__, \
+                std::string(text).c_str(), int(wpm)); ++failures; } } while (0)
+static bool keyedAt(const Edges &e, const std::vector<double> &want, double dit) {
+    const auto &got = e.list;
+    for (size_t i = 0; i < want.size() && i < got.size(); ++i) {
+        const double off = got[i].first - got[0].first - want[i];
+        if (std::abs(off) <= 15.0) continue;
+        std::printf("info: edge %d, the %s: %.1f dits after the one before, want %.1f\n", int(i),
+                    got[i].second ? "end of a gap" : "end of a mark",
+                    i ? (got[i].first - got[i - 1].first) / dit : 0, i ? (want[i] - want[i - 1]) / dit : 0);
+        return false;
+    }
+    if (got.size() == want.size()) return true;
+    std::printf("info: %d edges, want %d\n", int(got.size()), int(want.size()));
+    return false;
+}
+static bool keyedAs(const Edges &e, const std::string &text, int wpm) {
+    return keyedAt(e, edgesOf(text, wpm), 1200.0 / wpm);
+}
+
+// `act` from idle: what it sends starts at once and is keyed as `text`.
+static void sendsAs(Rig &r, int wpm, const std::string &text, const std::function<void(Edges &)> &act, int line) {
+    spin(50);
+    CHECK(!r.st.cwKeyerBusy());
+    r.st.setCwKeyerSpeedWpm(wpm);
+    Edges e;
+    e.listen(r.st);
+    act(e);
+    untilSent(r);
+    ++checks;
+    if (!keyedAs(e, text, wpm) || e.list[0].first > 40) {
+        std::printf("FAIL [%s] line %d  not '%s' at %d wpm (%d edges, the first after %.0f ms)\n", caseName, line,
+                    text.c_str(), wpm, int(e.list.size()), e.list.empty() ? -1 : e.list[0].first);
+        ++failures;
+    }
+}
+#define SENDS(wpm, text, ...) sendsAs(r, wpm, text, [&]([[maybe_unused]] Edges &e) { __VA_ARGS__; }, __LINE__)
+
+static void untilEdges(const Edges &e, size_t n) {
+    QElapsedTimer t; t.start();
+    while (e.count < n && t.elapsed() < 5000) spin(1);
+}
+
+static void gapMessages(Rig &r) {
+    r.mode(kCwu);
+    for (const int wpm : {5, 25, 60}) {
+        const QString a = wpm == 5 ? "T" : "TEST", b = wpm == 5 ? "E" : "CQ";
+        const std::string want = (a + " " + b).toStdString();
+        SENDS(wpm, want, r.st.sendCw(a); r.st.sendCw(b));
+        SENDS(wpm, want, r.st.sendCw(a + " "); r.st.sendCw(b));
+        SENDS(wpm, want, r.st.sendCw(a); r.st.sendCw(" " + b));
+        SENDS(wpm, want, r.st.sendCw(a + " "); r.st.sendCw(" " + b + " "));
+        SENDS(wpm, want, r.st.sendCw(a + "  "); r.st.sendCw("  " + b));
+    }
+    // It comes while the last mark, or the space after it, is going out.
+    SENDS(25, "TT EE", r.st.sendCw("TT"); untilEdges(e, 3); spin(40); r.st.sendCw("EE"));
+    SENDS(25, "TT EE", r.st.sendCw("TT "); untilEdges(e, 4); spin(100); r.st.sendCw("EE"));
+    SENDS(25, "TT EE", r.st.sendCw("TT "); untilEdges(e, 4); spin(100); r.st.sendCw(" EE"));
+    // Prosigns at the join.
+    SENDS(25, "TU |SK| |KN| CQ", r.st.sendCw("TU |SK|"); r.st.sendCw("|KN|"); r.st.sendCw("CQ"));
+    SENDS(25, "|SK| |KN|", r.st.sendCw("|SK| "); r.st.sendCw(" |KN|"));
+    // Nothing to send in the middle: no gap of its own.
+    SENDS(25, "TT EE", r.st.sendCw("TT"); r.st.sendCw(" "); r.st.sendCw(QString::fromUtf8("\u00e9")); r.st.sendCw("EE"));
+}
+
+// One message after another at another speed: the gap is a word gap of the second.
+static void gapSpeeds(Rig &r) {
+    r.mode(kCwu);
+    lyra::ui::TciServer tci(nullptr, &r.st, nullptr, nullptr);   // never started: no socket
+    const auto line = [&](const QString &s) {
+        QMetaObject::invokeMethod(&tci, "onTextMessage", Qt::DirectConnection, Q_ARG(QString, s));
+    };
+    for (const auto &[first, second] : {std::pair{25, 12}, std::pair{12, 25}, std::pair{20, 40}}) {
+        for (int way = 0; way < 4; ++way) {
+            spin(50);
+            Edges e;
+            e.listen(r.st);
+            const auto send = [&](const char *text, int wpm) {
+                if (way == 3) line(QStringLiteral("cw_macros_speed:%1;").arg(wpm)); else r.st.setCwKeyerSpeedWpm(wpm);
+                if (way == 3) line(QStringLiteral("cw_macros:0,%1;").arg(QLatin1String(text)));
+                else if (way == 0 || (way == 2 && wpm == first)) r.st.sendCw(text);
+                else r.st.cwQueueMessage("", text, "");
+            };
+            send("TT", first);
+            send("EE", second);
+            untilSent(r);
+            std::vector<double> want = edgesOf("TT", first);
+            const double from = want.back() + 7 * 1200.0 / second;
+            for (const double at : edgesOf("EE", second)) want.push_back(from + at);
+            std::printf("info: way %d, %d then %d wpm\n", way, first, second);
+            CHECK(keyedAt(e, want, 1200.0 / second));
+        }
+    }
+}
+
+static void gapTen(Rig &r) {
+    r.mode(kCwu);
+    std::string want = "TU 5NN";
+    for (int i = 1; i < 10; ++i) want += " TU 5NN";
+    SENDS(40, want, for (int i = 0; i < 10; ++i) r.st.sendCw("TU 5NN"));
+    SENDS(40, want, for (int i = 0; i < 10; ++i) r.st.sendCw(i & 1 ? "TU 5NN " : "TU 5NN"));
+    SENDS(40, want, for (int i = 0; i < 10; ++i) r.st.cwQueueMessage("TU ", "5NN", i & 1 ? " " : ""));
+    SENDS(40, want, for (int i = 0; i < 10; ++i) {
+        if (i % 3) r.st.sendCw("TU 5NN"); else r.st.cwQueueMessage("TU ", "5NN", ""); });
+}
+
+// cwQueueMessage, which keys letter by letter, by itself and with sendCw.
+static void gapQueue(Rig &r) {
+    r.mode(kCwu);
+    SENDS(25, "TT EE", r.st.cwQueueMessage("TT", "", ""); r.st.cwQueueMessage("EE", "", ""));
+    SENDS(25, "TT EE", r.st.cwQueueMessage("", "TT", ""); r.st.cwQueueMessage("", "EE", ""));
+    SENDS(25, "TT EE", r.st.cwQueueMessage("", "TT", " "); r.st.cwQueueMessage(" ", "EE", " "));
+    SENDS(5, "T E", r.st.cwQueueMessage("", "T", ""); r.st.cwQueueMessage("", "E", ""));
+    SENDS(60, "CQ TEST EE CQ TEST EE", r.st.cwQueueMessage("CQ TEST ", "EE", ""); r.st.cwQueueMessage("CQ TEST ", "EE", ""));
+    SENDS(25, "TEST EE", r.st.sendCw("TEST"); r.st.cwQueueMessage("", "EE", ""));
+    SENDS(25, "TEST EE", r.st.sendCw("TEST "); r.st.cwQueueMessage("", "EE", ""));
+    SENDS(25, "TEST EE", r.st.sendCw("TEST "); r.st.cwQueueMessage(" ", "EE", ""));
+    // One that is sent behind them waits for all of it.
+    SENDS(25, "TU EE CQ", r.st.cwQueueMessage("TU ", "EE", ""); r.st.sendCw("CQ"));
+    SENDS(25, "TU EE CQ", r.st.cwQueueMessage("TU ", "EE", " "); r.st.sendCw(" CQ"));
+    SENDS(25, "TU EE CQ TT EE", r.st.cwQueueMessage("TU ", "EE", ""); spin(200); r.st.sendCw("CQ");
+          r.st.cwQueueMessage("", "TT", ""); r.st.sendCw("EE"));
+    // And behind typed text, also while the keyer waits for more of that.
+    SENDS(25, "PARIS TU", r.st.cwTypeAhead("PARIS"); r.st.sendCw("TU"));
+    SENDS(25, "PARIS TU", r.st.cwTypeAhead("PARIS "); r.st.cwQueueMessage("", "TU", ""));
+    SENDS(25, "EE TU", r.st.cwTypeAhead("EE"); untilEdges(e, 4); spin(60); r.st.sendCw("TU"));
+    SENDS(25, "EE TU", r.st.cwTypeAhead("EE"); untilEdges(e, 4); spin(60); r.st.cwQueueMessage("TU", "", ""));
+    // Backspace takes back a typed letter, not the message behind it.
+    SENDS(25, "TTTT CQ", r.st.cwTypeAhead("TTTTE"); r.st.sendCw("CQ"); CHECK(r.st.cwBackspaceTypeAhead()));
+    // A call that is corrected keeps the gap before it.
+    SENDS(25, "TT EE", r.st.cwQueueMessage("TT", "", ""); r.st.cwQueueMessage("", "N0CALL", ""); r.st.cwCorrectCallsign("EE"));
+}
+
+// After a stop, a trip or the end of the text nothing is left of what was there.
+static void gapStop(Rig &r) {
+    r.mode(kCwu);
+    for (const int wpm : {12, 25}) {
+        r.st.setCwKeyerSpeedWpm(wpm);
+        r.st.sendCw("PARIS");
+        r.st.sendCw("PARIS");
+        r.st.cwQueueMessage("", "PARIS", "");
+        spin(400);
+        CHECK(r.st.cwKeyerBusy());
+        r.st.abortCw();
+        spin(100);
+        SAME(r.radio.rfDuring(700), 0);
+        SENDS(wpm, "CQ TU", r.st.sendCw("CQ"); r.st.sendCw("TU"));
+        SENDS(wpm, "TT", r.st.sendCw("TT"));          // idle by now
+        SENDS(wpm, "TT", r.st.sendCw(" TT "));
+        SENDS(wpm, "TT", r.st.cwQueueMessage(" ", "TT", ""));
+    }
+    // Stopped in the gap itself.
+    r.st.setCwKeyerSpeedWpm(12);
+    r.st.sendCw("T");
+    r.st.sendCw("PARIS");
+    spin(600);                                        // 300 ms of mark, 700 of gap
+    r.st.abortCw();
+    SAME(r.radio.rfDuring(1000), 0);
+    SENDS(12, "TT", r.st.sendCw("TT"));
+
+    r.radio.swr = 10.0;
+    r.st.setCwKeyerSpeedWpm(25);
+    for (int i = 0; i < 5; ++i) { r.st.sendCw("PARIS"); r.st.cwQueueMessage("", "PARIS", ""); }
+    QElapsedTimer t; t.start();
+    while (!tripped(r) && t.elapsed() < 5000) spin(5);
+    CHECK(tripped(r) && !paBit());
+    r.radio.swr = 1.2;
+    spin(100);
+    SAME(r.radio.rfDuring(3000), 0);
+    CHECK(!r.st.cwKeyerBusy() && paBit());
+    SENDS(25, "CQ TU", r.st.sendCw("CQ"); r.st.sendCw("TU"));
+    CHECK(!tripped(r));
+}
+
+// Terminal mode keeps the transmitter up between messages: the gap counts from the
+// last mark, and what comes later than that starts at once.
+static void gapHold(Rig &r) {
+    r.mode(kCwu);
+    const auto off = [&] { r.st.setCwTerminal(false); };
+    for (const bool staged : {false, true}) {
+        const auto send = [&](const char *s) { if (staged) r.st.cwQueueMessage("", s, ""); else r.st.sendCw(s); };
+        r.st.setCwTerminal(true);
+        SENDS(25, "TT EE", send("TT"); untilEdges(e, 4); spin(60); send("EE"); spin(50); off());
+        r.st.setCwTerminal(true);
+        SENDS(25, "TT EE", send("TT "); untilEdges(e, 4); spin(60); send("EE"); spin(50); off());
+        for (const char *first : {"TT", "TT "}) {
+            r.st.setCwTerminal(true);
+            r.st.setCwKeyerSpeedWpm(25);
+            send(first);
+            spin(1500);
+            CHECK(r.st.cwKeyerBusy());
+            Edges e;
+            e.listen(r.st);
+            send("EE");
+            spin(50);
+            off();
+            untilSent(r);
+            KEYED(e, "EE", 25);
+            CHECK(!e.list.empty() && e.list[0].first < 40);
+        }
+    }
+}
+
+// Typed letters are spaced as ever.
+static void gapTyped(Rig &r) {
+    r.mode(kCwu);
+    const auto type = [&](const char *s) { for (; *s; ++s) r.st.cwTypeAhead(QString(QLatin1Char(*s))); };
+    SENDS(25, "PARIS PARIS", type("PARIS PARIS"));
+    SENDS(60, "PARIS PARIS", type("PARIS  PARIS "));
+    SENDS(5, "TE", type("TE"));
+    SENDS(25, "EET", type("EE"); untilEdges(e, 4); spin(60); type("T"));
+    SENDS(25, "TTTE", type("TTTT"); CHECK(r.st.cwBackspaceTypeAhead()); type("E"));
+    SENDS(25, "TT EETT", r.st.cwQueueMessage("TT ", "EE", ""); type("TT"));
+    // Behind a message sent whole: a letter gap, or with a space typed a word gap.
+    for (const int wpm : {5, 25, 60}) {
+        SENDS(wpm, "TE", r.st.sendCw("T"); type("E"));
+        SENDS(wpm, "T E", r.st.sendCw("T"); type(" E"));
+    }
+    SENDS(25, "TUEE", r.st.sendCw("TU"); type("EE"));
+    SENDS(25, "TTE", r.st.sendCw("TT"); untilEdges(e, 3); spin(40); type("E"));   // the last mark is on the air
+    SENDS(25, "TU CQE", r.st.sendCw("TU"); r.st.sendCw("CQ"); type("E"));
+    SENDS(25, "K TUE", type("K"); r.st.sendCw("TU"); type("E"));
+    SENDS(25, "K TU E", type("K"); r.st.sendCw("TU"); type(" E"));
+    // One that ends in a word gap of its own needs no more, typed space or not.
+    SENDS(25, "TU E", r.st.sendCw("TU "); type("E"));
+    SENDS(25, "TU E", r.st.sendCw("TU "); type(" E"));
+    SENDS(25, "K TU EE", type("K"); r.st.sendCw("TU "); type("EE"));
+    SENDS(25, "K TU EE", type("K"); r.st.sendCw("TU "); type(" EE"));
+    // Nor does a space that came by itself over TCI.
+    SENDS(25, "K T", type("K"); r.st.sendCwMacro(" "); type("T"));
+    SENDS(25, "K T", type("K"); r.st.sendCwMacro(" "); type(" T"));
+    SENDS(25, "K T", r.st.sendCw("K"); r.st.sendCwMacro(" "); type("T"));
+    // A queued message that is taken back whole leaves no gap behind.
+    SENDS(25, "TTE", r.st.cwQueueMessage("", "TT", ""); r.st.cwQueueMessage("", "EE", "");
+          CHECK(r.st.cwBackspaceTypeAhead() && r.st.cwBackspaceTypeAhead()); type("E"));
+    SENDS(25, "TT EE", r.st.cwQueueMessage("", "TT", ""); r.st.cwQueueMessage("", "ET", "");
+          CHECK(r.st.cwBackspaceTypeAhead()); type("E"));
+    // In terminal mode the gap behind a message counts from its last mark.
+    r.st.setCwTerminal(true);
+    SENDS(25, "TTE", r.st.sendCw("TT"); untilEdges(e, 4); spin(60); type("E"); spin(50); r.st.setCwTerminal(false));
+    r.st.setCwTerminal(true);
+    r.st.sendCw("TT");
+    spin(1000);
+    Edges after;
+    after.listen(r.st);
+    type("E");
+    spin(50);
+    r.st.setCwTerminal(false);
+    untilSent(r);
+    CHECK(after.list.size() == 2 && after.list[0].first < 40);
+    // In terminal mode a letter waits its gap from the moment it is typed.
+    r.st.setCwTerminal(true);
+    type("E");
+    spin(1000);
+    Edges late;
+    late.listen(r.st);
+    type("E");
+    spin(50);
+    r.st.setCwTerminal(false);
+    untilSent(r);
+    CHECK(late.list.size() == 2 && std::abs(late.list[0].first - 3 * 48.0) < 20);
+}
+
+// TCI: cw_macros as it comes in, spaces and all.
+static void gapTci(Rig &r) {
+    r.mode(kCwu);
+    lyra::ui::TciServer tci(nullptr, &r.st, nullptr, nullptr);   // never started: no socket
+    const auto line = [&](const QString &s) {
+        CHECK(QMetaObject::invokeMethod(&tci, "onTextMessage", Qt::DirectConnection, Q_ARG(QString, s)));
+    };
+    const auto macro = [&](const char *s) { line(QStringLiteral("cw_macros:0,%1;").arg(QLatin1String(s))); };
+    // Letters one at a time.
+    SENDS(25, "CQ", macro("C"); macro("Q"));
+    SENDS(12, "TEST", for (const char *s : {"T", "E", "S", "T"}) macro(s));
+    SENDS(25, "TE", macro("T"); untilEdges(e, 1); spin(60); macro("E"));
+    SENDS(25, "E T", macro("E"); macro(" "); macro("T"));
+    SENDS(25, "E T", macro("E "); macro("T"));
+    SENDS(25, "E T", macro("E"); macro(" T"));
+    SENDS(25, "E T", macro("E "); macro(" "); macro("  "); macro(" T "));
+    SENDS(25, "E T", line("cw_macros:0,E ;\r\n"); line("CW_MACROS:0,T"));
+    SENDS(25, "E T", line("cw_macros:0,E \n"); line("cw_macros:0,T;"));
+    // Longer text.
+    SENDS(25, "TEST CQ", macro("TEST"); macro("CQ"));
+    SENDS(25, "TEST CQ", macro("TEST "); macro(" CQ "));
+    SENDS(25, "TEST CQ", macro("TEST"); macro(" "); macro("CQ"));
+    SENDS(60, "TEST CQ", macro("TEST"); macro("CQ"));
+    SENDS(25, "TESTE", macro("TEST"); macro("E"));
+    SENDS(25, "TEST E", macro("TEST "); macro("E"));
+    SENDS(25, "E TEST", macro("E"); macro("TEST"));
+    SENDS(25, "E |SK|", macro("E"); macro("|SK|"));
+    SENDS(25, "TT EE", line("cw_msg:0,,TT,;"); line("cw_msg:0,,EE,;"));
+    // What comes in one go is sent in the order it came.
+    SENDS(25, "TEST EE", macro("TEST"); line("cw_msg:0,,EE,;"));
+    SENDS(25, "TT CQ EE", line("cw_msg:0,,TT,;"); macro("CQ"); line("cw_msg:0,,EE,;"));
+    SENDS(25, "TEST EE", macro("TEST"); line("cw_msg:0,,N0CALL,;"); line("cw_msg:EE;"));
+    // A stop too, and it doesn't wait for this thread: it ends all that came before it
+    // and nothing that comes after.
+    for (const bool running : {true, false}) {
+        if (running) { macro("PARIS"); line("cw_msg:0,,PARIS,;"); spin(300); CHECK(r.st.cwKeyerBusy()); }
+        macro("PARIS");
+        line("cw_msg:0,,PARIS,;");
+        line("cw_macros_stop;");
+        QThread::msleep(20);
+        SAME(lyra::wire::prn->tx[0].cwx, 0);
+        SAME(lyra::wire::prn->tx[0].cwx_ptt, 0);
+        spin(300);
+        CHECK(!r.st.cwKeyerBusy());
+
+        if (running) { macro("PARIS"); spin(300); }
+        macro("PARIS");
+        line("cw_msg:0,,PARIS,;");
+        line("cw_macros_stop;");
+        Edges e;
+        e.listen(r.st);                               // the end of the old mark is no edge here
+        macro("TT");
+        line("cw_msg:0,,EE,;");
+        untilEdges(e, 8);
+        untilSent(r);
+        KEYED(e, "TT EE", 25);
+    }
+    macro("PARIS");                                   // nor does a space just after it key
+    spin(300);
+    line("cw_macros_stop;");
+    macro(" ");
+    spin(300);
+    CHECK(!r.st.cwKeyerBusy());
+    // A space with nothing going out keys nothing, and is not kept for later.
+    std::atomic<int> ups{0};
+    r.st.setCwEdgeHook([&ups](bool key, bool ptt) { if (key || ptt) ++ups; });
+    macro(" ");
+    spin(300);
+    r.st.setCwEdgeHook({});
+    SAME(ups, 0);
+    CHECK(!r.st.cwKeyerBusy());
+    SENDS(25, "T", macro("T"));
+    // With TX off the first of it tells the operator, and none of it is sent later.
+    r.st.setTxEnabled(false);
+    macro("E");
+    macro(" ");
+    macro("T");
+    spin(300);
+    REFUSED("TX is off. Turn it on to transmit.");
+    r.st.setTxEnabled(true);
+    SAME(r.radio.rfDuring(700), 0);
+}
+
+// sendCw says whether the text was taken, also through the panels' bridge.
+static void sendResult(Rig &r) {
+    const auto took = [&](const QString &text) {
+        const QVariant v = lyra::bridge::panel_objects::invoke("stream", &r.st, "sendCw", {text});
+        return v.metaType().id() == QMetaType::Bool ? int(v.toBool()) : -1;
+    };
+    r.mode(kUsb);
+    SAME(took("TEST"), 0);
+    r.mode(kCwu);
+    r.st.setCwKeyerSpeedWpm(25);
+    for (const char *none : {"", " ", "  \t", "||", "< >", "\u00e9", "\u65e5\u672c"}) SAME(took(QString::fromUtf8(none)), 0);
+    SAME(r.radio.rfDuring(500), 0);
+    CHECK(!r.st.cwKeyerBusy());
+    REFUSED("");
+
+    SENDS(25, "TEST CQ", SAME(took("TEST"), 1); SAME(took(" "), 0); SAME(took("CQ"), 1));   // started, queued
+    SENDS(25, "E", SAME(took(QString::fromUtf8("\u00e9E")), 1));
+    SENDS(25, "E", CHECK(QMetaObject::invokeMethod(&r.st, "sendCw", Qt::QueuedConnection,
+                                                   Q_ARG(QString, QStringLiteral("E")))));
+
+    for (const By by : {By::TxOff, By::Inhibit, By::Convert}) {
+        const Block block{r, by};
+        block(true);
+        SAME(took("TEST"), 0);
+        REFUSED(block.why());
+        block(false);
+        SAME(r.radio.rfDuring(500), 0);
+    }
+
+    // Sent while the keyer lets go, held there by its own thread: also after a stop it
+    // takes the text, which came later, for a start of its own.
+    for (const bool stop : {true, false}) {
+        std::atomic<bool> letsGo{false}, goOn{false};
+        std::atomic<int> marks{0};
+        r.st.setCwEdgeHook([&](bool key, bool ptt) {
+            if (letsGo) { if (key) ++marks; return; }
+            if (key || ptt) return;
+            letsGo = true;
+            QElapsedTimer t; t.start();
+            while (!goOn && t.elapsed() < 2000) QThread::usleep(100);
+        });
+        r.st.sendCw(stop ? "PARIS" : "E");
+        QElapsedTimer t; t.start();
+        while (!r.st.cwKeyerBusy() && t.elapsed() < 1000) spin(1);
+        if (stop) r.st.abortCw();
+        while (!letsGo && t.elapsed() < 2000) spin(1);
+        CHECK(letsGo && r.st.cwKeyerBusy());
+        SAME(took("E"), 1);
+        goOn = true;
+        spin(500);
+        SAME(marks, 1);
+        CHECK(!r.st.cwKeyerBusy());
+        r.st.setCwEdgeHook({});
+    }
+
+    // And before it even knows of the stop, held in the middle of the text: a space then
+    // is a space behind nothing, and must not bring the transmitter up.
+    for (const bool space : {true, false}) {
+        std::atomic<bool> inMark{false}, goOn{false};
+        std::atomic<int> marks{0}, ups{0};
+        std::atomic<bool> up{true};
+        r.st.setCwEdgeHook([&](bool key, bool ptt) {
+            if (!inMark) {
+                if (!key) return;
+                inMark = true;
+                QElapsedTimer t; t.start();
+                while (!goOn && t.elapsed() < 2000) QThread::usleep(100);
+                return;
+            }
+            if (key) ++marks;
+            if (ptt && !up) ++ups;
+            up = ptt;
+        });
+        r.st.sendCw("PARIS");
+        QElapsedTimer t; t.start();
+        while (!inMark && t.elapsed() < 2000) QThread::usleep(100);
+        r.st.abortCw();
+        if (space) r.st.sendCwMacro(" "); else SAME(took("E"), 1);
+        goOn = true;
+        spin(500);
+        SAME(marks, space ? 0 : 1);
+        SAME(ups, space ? 0 : 1);
+        CHECK(inMark && !r.st.cwKeyerBusy());
+        r.st.setCwEdgeHook({});
+    }
+
+    // Stopped by the SWR: refused while that is new, taken when it has lifted.
+    trip(r);
+    SAME(took("TEST"), 0);
+    r.radio.key(false);
+    r.radio.swr = 1.2;
+    spin(2500);
+    SAME(took("TEST"), 1);
+    CHECK(r.radio.rfDuring(500) > 0);
+}
+
 static void hostKeyed(Rig &r) {
     r.mode(kUsb);
     r.radio.swr = 10.0;
@@ -3008,6 +4991,62 @@ static void zeroTune(Rig &r) {
     r.st.setTuneEnabled(false);                       // and no MOX is left behind it
     spin(300);
     CHECK(!r.st.moxActive());
+    // A TCI program's Tune is let by as the console's is.
+    lyra::ui::TciServer tci(nullptr, &r.st, nullptr, nullptr);   // never started: no socket
+    const auto line = [&](const char *s) {
+        QMetaObject::invokeMethod(&tci, "onTextMessage", Qt::DirectConnection, Q_ARG(QString, QString::fromLatin1(s)));
+        spin(300);
+    };
+    line("tune:0,true;");
+    CHECK(r.st.moxActive() && r.st.tuneEnabled() && !paBit());
+    REFUSED("");
+    line("tune:0,false;");
+    CHECK(!r.st.moxActive() && !r.st.tuneEnabled());
+}
+
+// With the CW filter rule: the filter's wait and its own hold don't open a way at 0%.
+static void zeroFilter(Rig &r) {
+    r.st.setOcAccessory(OcAccessory::N2adr);
+    r.st.setCwKeyerSpeedWpm(25);
+    r.mode(kCwu);
+    simplexAt(r, k40);
+    spin(300);
+    CHECK(paBit());
+    // Text that waits for the filter is dropped with the drive, not sent when it is back.
+    r.st.setRx1FreqHz(k20);
+    sendText(r, 25);
+    spin(5);                                          // the keyer's thread has it, and waits
+    CHECK(r.st.cwKeyerBusy());
+    r.st.setTxDriveLevel(0);
+    SAME(r.radio.rfDuring(400), 0);
+    CHECK(!r.st.cwKeyerBusy() && !paBit());
+    r.st.setTxDriveLevel(kDrive);
+    SAME(r.radio.rfDuring(700), 0);
+    CHECK(paBit());
+    // The filter's wait ends at 0%: the PA stays off.
+    r.st.setTxDriveLevel(0);
+    r.st.setRx1FreqHz(k40);
+    spin(300);
+    CHECK(!paBit());
+    // Both at once: 0% is told first, and neither gives the other's hold away.
+    splitAt(r, k40, k20);
+    r.st.sendCw("E");
+    REFUSED(kZeroText);
+    r.st.setTxDriveLevel(kDrive);
+    CHECK(!paBit());
+    r.st.sendCw("E");
+    REFUSED(kFilterText);
+    r.st.setTxDriveLevel(0);
+    r.st.setSplitEnabled(false);
+    spin(300);
+    CHECK(!paBit());
+    r.radio.key(true);
+    SAME(r.radio.rfDuring(500), 0);
+    r.radio.key(false);
+    spin(kUpMs + 100);
+    r.st.setTxDriveLevel(kDrive);
+    spin(300);
+    CHECK(paBit());
 }
 
 // A fold isn't 0%, but the slider at 0 during one is.
@@ -3027,6 +5066,18 @@ static void zeroFold(Rig &r) {
     CHECK(!paBit());
     spin(100);
     SAME(r.radio.rfDuring(700), 0);
+    // The next key-down ends the fold, and doesn't bring back more than the 0%.
+    r.radio.key(false);
+    spin(2500);
+    r.mode(kUsb);
+    r.st.requestMox(true);
+    spin(300);
+    CHECK(r.st.moxActive());
+    SAME(r.st.txDriveLevel(), 0);
+    r.st.requestMox(false);
+    spin(300);
+    r.mode(kCwu);
+    CHECK(!paBit());
 }
 
 // 0% from the settings: held from the first word to the radio, and after a new link.
@@ -3071,6 +5122,916 @@ static void zeroP2(Rig &r) {
     CHECK(!paBit());
 }
 
+// MOX asked for again just after a protection cut, before the radio has let go: the
+// carrier never stops, and the check has to be on it as on a new one.
+enum class Cut { Swr, Floor, Watts };
+static void rekey(Rig &r, Cut cut) {
+    auto &st = r.st;
+    const std::string name = caseName;
+    st.setTxDriveLevel(255);
+    st.setFoldMinDrivePct(10);
+    st.setSwrProtectAction(cut == Cut::Floor ? 1 : 0);
+    r.mode(kUsb);
+    const auto bad = [&](bool on) {
+        if (cut == Cut::Watts) st.setMaxOutputW(on ? 1.0 : 5.0);   // the radio makes 3 W at any drive
+        else r.radio.swr = on ? 10.0 : 1.2;
+    };
+    const auto untilOff = [&] {
+        QElapsedTimer t; t.start();
+        while (st.moxActive() && t.elapsed() < 5000) spin(5);
+        std::printf("info: %s: off after %lld ms\n", caseName, (long long)t.elapsed());
+        CHECK(!st.moxActive() && st.swrProtectTripped());
+    };
+    int edges = 0;
+    QObject::connect(&st, &HL2Stream::moxActiveChanged, &st, [&] { ++edges; });
+    for (const bool cured : {false, true}) {
+        const std::string in = name + (cured ? ", cured" : ", still bad");
+        caseName = in.c_str();
+        bad(true);
+        if (cut == Cut::Watts) st.setCapArmed(true);
+        spin(200);
+        edges = 0;
+        bool again = false;
+        const auto link = QObject::connect(&st, &HL2Stream::swrProtectCut, &st, [&] {
+            if (again || askedOf(st)) return;         // a fold
+            again = true;
+            if (cured) bad(false);
+            st.requestMoxFromTci(true);
+        }, Qt::QueuedConnection);
+        st.requestMoxFromTci(true);
+        QElapsedTimer t; t.start();
+        while (!again && t.elapsed() < 5000) spin(1);
+        CHECK(again);
+        spin(60);
+        CHECK(st.moxActive());
+        SAME(edges, 1);                               // it is the same carrier
+        CHECK(!st.swrProtectTripped() && st.swrProtectReason().isEmpty() && st.cwStopText().isEmpty());
+        const int drive = st.txWireDriveByte();
+        if (cured) {
+            spin(1500);
+            CHECK(st.moxActive() && !st.swrProtectTripped());
+            CHECK(r.radio.rfDuring(100) > 0);
+            SAME(st.txWireDriveByte(), drive);
+            bad(true);
+        }
+        untilOff();
+        QObject::disconnect(link);
+        bad(!cured);
+        spin(500);
+        st.requestMoxFromTci(true);                   // a new key-down, with the same drive
+        spin(100);
+        CHECK(st.moxActive() && !st.swrProtectTripped());
+        SAME(drive, st.txWireDriveByte());
+        st.requestMox(false);
+        spin(500);
+    }
+    SAME(r.timeouts, 0);
+}
+
+// ---- Transverters ---------------------------------------------------------
+
+// The texts of .scratch/tx-safety/spec.md.
+static const char *const kRxOnlyText = "This transverter is set to receive only.";
+static const char *const kOutsideText =
+    "VFO A is on a transverter band but transmit isn't. Turn off split or XIT, or move VFO A.";
+static const char *const kShiftText =
+    "The repeater shift lands on a different transverter. Change the shift.";
+
+constexpr quint32 k2m = 144300000, k70 = 432200000;
+// 2 m, split in the middle for some cases, and 70 cm.  With the PA on unless asked for:
+// so the radio makes RF there, and shows what it sends.
+struct Slots {
+    lyra::ui::XvtrSlots all;
+    explicit Slots(Rig &r) : all(&r.st, nullptr) {
+        for (int i = 0; i < all.slotCount(); ++i) off(i);
+        two();
+        seventy();
+    }
+    void off(int i) { all.setSlot(i, false, "", 0, 0, 0, 0, true, false); }
+    void two(bool paOff = false, bool rxOnly = false) {
+        all.setSlot(0, true, "2m", 144e6, 148e6, 116e6, 0, paOff, rxOnly);
+    }
+    void seventy(bool paOff = false, bool rxOnly = false) {
+        all.setSlot(1, true, "70cm", 432e6, 440e6, 404e6, 0, paOff, rxOnly);
+    }
+};
+// Where the radio transmits: its own oscillator, in Hz.
+static int sentHz() { return lyra::wire::prn->tx[0].frequency; }
+
+// Refused from everywhere, and a key in the KEY jack as well; then `lift`, with that key
+// still down.  `paOff`: a transverter wants the PA off there afterwards.
+static void xvtrRefuses(Rig &r, const char *why, const std::function<void()> &lift, bool paOff) {
+    const char *const in = caseName;
+    auto &st = r.st;
+    for (const Way way : {Way::Mox, Way::Tune, Way::TwoTone, Way::Vox, Way::Tci, Way::Foot, Way::Text}) {
+        const std::string what = std::string(in) + ", " + nameOf(way);
+        caseName = what.c_str();
+        if (way == Way::Text) r.mode(kCwu);
+        spin(way == Way::Text ? 200 : 60);
+        CHECK(!paBit());
+        press(r, way);
+        spin(120);
+        CHECK(!st.moxActive() && !lyra::wire::XmitBit && !st.tuneEnabled() && !st.twoToneEnabled()
+              && !st.cwKeyerBusy());
+        REFUSED(why);
+        letGo(r, way);
+        spin(60);
+    }
+    caseName = in;
+    CHECK(!st.sendCw("E", Source::Tci));
+    st.cwTypeAhead("E");
+    st.cwQueueMessage("CQ ", "N0CALL", "");
+    CHECK(!st.cwKeyerBusy());
+    REFUSED(why);
+    for (const int mode : {kCwu, kUsb}) {
+        r.mode(mode);
+        r.radio.key(true);
+        SAME(r.radio.rfDuring(200), 0);
+        REFUSED(why);
+        CHECK(!paBit());
+        if (mode == kCwu) { r.radio.key(false); spin(kUpMs); }
+    }
+    lift();                                           // and the key is still down
+    CHECK(!paBit());
+    REFUSED(kHeldText);
+    press(r, Way::Mox);
+    spin(120);
+    CHECK(!st.moxActive());
+    REFUSED(kKeyDownText);
+    letGo(r, Way::Mox);
+    SAME(r.radio.rfDuring(200), 0);
+    r.radio.key(false);
+    spin(kUpMs);
+    REFUSED("");
+    CHECK(paBit() == !paOff);
+    r.radio.key(true);                                // pressed again: as ever
+    CHECK((r.radio.rfDuring(200) > 0) == !paOff);
+    r.radio.key(false);
+    spin(700);
+    press(r, Way::Mox);
+    spin(150);
+    CHECK(st.moxActive() && paBit() == !paOff);
+    REFUSED("");
+    letGo(r, Way::Mox);
+    spin(150);
+}
+
+// Rule 1: VFO A on a transverter, and transmit on none.
+static void xvtrOutside(Rig &r) {
+    r.st.setHwPttEnabled(true);
+    r.st.setCwHangDelayMs(0);
+    r.st.setOcAccessory(OcAccessory::Off);
+    Slots xv(r);
+    auto &st = r.st;
+    const std::string name = caseName;
+    for (const bool paOff : {false, true}) {
+        xv.two(paOff);
+        const std::string pa = paOff ? ", PA off" : ", PA on";
+        const std::string split = name + ", split" + pa, xit = name + ", XIT" + pa,
+                          shift = name + ", repeater" + pa, away = name + ", VFO A moved" + pa;
+        r.mode(kUsb);
+        caseName = split.c_str();
+        splitAt(r, k2m, k20);
+        xvtrRefuses(r, kOutsideText, [&] { st.setSplitEnabled(false); }, paOff);
+
+        r.mode(kUsb);
+        caseName = away.c_str();
+        splitAt(r, k2m, k20);
+        xvtrRefuses(r, kOutsideText, [&] { st.setRx1FreqHz(k20 + 5000); }, false);
+
+        r.mode(kUsb);
+        caseName = xit.c_str();
+        simplexAt(r, 147999000);
+        st.setXitOffsetHz(5000);
+        st.setXitEnabled(true);
+        xvtrRefuses(r, kOutsideText, [&] { st.setXitEnabled(false); }, paOff);
+
+        r.mode(kUsb);
+        caseName = shift.c_str();
+        splitAt(r, 147700000, 148300000);
+        st.setRptActive(true);
+        xvtrRefuses(r, kOutsideText, [&] { st.setVfoBHz(147100000); }, paOff);
+        st.setSplitEnabled(false);
+        caseName = name.c_str();
+    }
+    SAME(r.timeouts, 0);
+    st.setXvtrSlots(nullptr);
+}
+
+// Rule 2: on two of them, as for a satellite.  The PA is off if either wants that, and
+// receive only on either refuses.
+static void xvtrTwo(Rig &r) {
+    r.st.setHwPttEnabled(true);
+    r.st.setCwHangDelayMs(0);
+    r.st.setOcAccessory(OcAccessory::Off);
+    Slots xv(r);
+    auto &st = r.st;
+    const std::string name = caseName;
+    for (const bool aOff : {false, true}) {
+        for (const bool bOff : {false, true}) {
+            const std::string in = name + (aOff ? ", A off" : ", A on") + (bOff ? ", B off" : ", B on");
+            caseName = in.c_str();
+            const bool pa = !aOff && !bOff;
+            xv.two(aOff);
+            xv.seventy(bOff);
+            splitAt(r, k2m, k70);
+            for (const Way way : {Way::Mox, Way::Tune, Way::TwoTone, Way::Vox, Way::Tci, Way::Foot}) {
+                r.mode(kUsb);
+                CHECK(paBit() == pa);
+                press(r, way);
+                spin(150);
+                CHECK(st.moxActive() && paBit() == pa);
+                CHECK((r.radio.rfDuring(50) > 0) == pa);
+                SAME(sentHz(), 28200000 - (way == Way::Tune ? 600 : 0));
+                REFUSED("");
+                letGo(r, way);
+                spin(kUpMs);
+            }
+            r.mode(kCwu);
+            CHECK(st.sendCw("E"));
+            CHECK((r.radio.rfDuring(200) > 0) == pa);
+            spin(500);
+            r.radio.key(true);
+            CHECK((r.radio.rfDuring(200) > 0) == pa);
+            r.radio.key(false);
+            spin(700);
+            REFUSED("");
+        }
+    }
+    // With VFO A not on one, the one that transmits decides, as ever.
+    for (const bool bOff : {false, true}) {
+        const std::string in = name + ", VFO A on HF" + (bOff ? ", B off" : ", B on");
+        caseName = in.c_str();
+        r.mode(kUsb);
+        xv.two(!bOff);
+        xv.seventy(bOff);
+        splitAt(r, k20, k70);
+        press(r, Way::Mox);
+        spin(150);
+        CHECK(st.moxActive() && paBit() == !bOff);
+        REFUSED("");
+        letGo(r, Way::Mox);
+        spin(150);
+    }
+    struct Only { const char *what; bool two, seventy; quint32 a, b; };
+    for (const Only &o : {Only{"VFO A receive only", true, false, k2m, k70},
+                          Only{"transmit receive only", false, true, k2m, k70},
+                          Only{"receive only, transmit on HF", true, false, k2m, k20}}) {
+        const std::string in = name + ", " + o.what;
+        caseName = in.c_str();
+        r.mode(kUsb);
+        xv.two(false, o.two);
+        xv.seventy(false, o.seventy);
+        splitAt(r, o.a, o.b);
+        xvtrRefuses(r, kRxOnlyText, [&] {
+            if (o.b == k20) st.setRx1FreqHz(k20);
+            else { xv.two(); xv.seventy(); }
+        }, false);
+    }
+    SAME(r.timeouts, 0);
+    st.setXvtrSlots(nullptr);
+}
+
+// Rule 3: a repeater shift from one slot into another only if both are the same transverter.
+static void xvtrShift(Rig &r) {
+    r.st.setHwPttEnabled(true);
+    r.st.setCwHangDelayMs(0);
+    r.st.setOcAccessory(OcAccessory::Off);
+    Slots xv(r);
+    auto &st = r.st;
+    const std::string name = caseName;
+    constexpr quint32 lowHz = 145500000, highHz = 146100000;
+    const auto low = [&](double lo, double err, bool paOff, bool rxOnly) {
+        xv.all.setSlot(0, true, "2m low", 144e6, 145999999, lo, err, paOff, rxOnly);
+    };
+    xv.all.setSlot(2, true, "2m high", 146e6, 148e6, 116e6, 0, false, false);
+    const auto shifted = [&](quint32 a, quint32 b) { splitAt(r, a, b); st.setRptActive(true); CHECK(st.rptActive()); };
+    struct Pair { const char *what; double lo, err; bool paOff, rxOnly; const char *why; };
+    for (const Pair &p : {Pair{"the same", 116e6, 0, false, false, ""},
+                          Pair{"offset", 117e6, 0, false, false, kShiftText},
+                          Pair{"error", 116e6, 300, false, false, kShiftText},
+                          Pair{"PA", 116e6, 0, true, false, kShiftText},
+                          Pair{"receive only", 116e6, 0, false, true, kRxOnlyText}}) {
+        for (const bool up : {true, false}) {
+            const std::string in = name + ", " + p.what + (up ? ", up" : ", down");
+            caseName = in.c_str();
+            r.mode(kUsb);
+            low(p.lo, p.err, p.paOff, p.rxOnly);
+            up ? shifted(lowHz, highHz) : shifted(highHz, lowHz);
+            if (*p.why) {
+                if (up) xvtrRefuses(r, p.why, [&] { low(116e6, 0, false, false); }, false);
+                low(p.lo, p.err, p.paOff, p.rxOnly);
+                CHECK(!paBit());
+            }
+            press(r, Way::Mox);
+            spin(150);
+            CHECK(st.moxActive() == !*p.why);
+            REFUSED(p.why);
+            letGo(r, Way::Mox);
+            spin(150);
+            if (p.rxOnly) continue;
+            st.setRptActive(false);                   // as plain split it is two transverters
+            spin(100);
+            REFUSED("");
+            press(r, Way::Mox);
+            spin(150);
+            CHECK(st.moxActive() && paBit() == !p.paOff);
+            letGo(r, Way::Mox);
+            spin(150);
+        }
+    }
+    // Inside one slot, and on HF, a shift is a shift.
+    caseName = "xvtr-shift, one slot";
+    r.mode(kUsb);
+    for (const auto &[a, b] : {std::pair{146700000u, 146100000u}, std::pair{29640000u, 29540000u}}) {
+        shifted(a, b);
+        press(r, Way::Mox);
+        spin(150);
+        CHECK(st.moxActive() && paBit());
+        REFUSED("");
+        letGo(r, Way::Mox);
+        spin(150);
+    }
+    st.setXvtrSlots(nullptr);
+}
+
+// Rule 5: at the edges it is what is sent that counts, not the dial.  CW is a pitch off
+// it, and outside CW Tune moves the oscillator 600 Hz away and comes back with its tone.
+static void xvtrEdges(Rig &r) {
+    r.st.setOcAccessory(OcAccessory::Off);
+    Slots xv(r);
+    auto &st = r.st;
+    const std::string name = caseName;
+    constexpr quint32 lowHz = 144000000, highHz = 148000000;
+    constexpr int kAm = 6, pitch = 700;
+    st.setCwPitchHz(pitch);
+    struct At { const char *what; int mode; Way way; quint32 hz; int off; bool sent; };
+    const std::vector<At> ats = {
+        {"voice, low end", kUsb, Way::Mox, lowHz, 0, true},
+        {"voice, high end", kUsb, Way::Mox, highHz, 0, true},
+        {"CWU at the end", kCwu, Way::Mox, highHz - pitch, pitch, true},
+        {"CWU over it", kCwu, Way::Mox, highHz - pitch + 1, pitch, false},
+        {"CWU, low end", kCwu, Way::Mox, lowHz, pitch, true},
+        {"CWL at the end", kCwl, Way::Mox, lowHz + pitch, -pitch, true},
+        {"CWL over it", kCwl, Way::Mox, lowHz + pitch - 1, -pitch, false},
+        {"CWL, high end", kCwl, Way::Mox, highHz, -pitch, true},
+        {"USB Tune at the end", kUsb, Way::Tune, lowHz + 600, -600, true},
+        {"USB Tune over it", kUsb, Way::Tune, lowHz + 599, -600, false},
+        {"USB Tune, high end", kUsb, Way::Tune, highHz, -600, true},
+        {"LSB Tune at the end", kLsb, Way::Tune, highHz - 600, 600, true},
+        {"LSB Tune over it", kLsb, Way::Tune, highHz - 599, 600, false},
+        {"AM Tune, low end", kAm, Way::Tune, lowHz, 0, true},
+        {"CWU Tune at the end", kCwu, Way::Tune, highHz - pitch, pitch, true},
+        {"CWU Tune over it", kCwu, Way::Tune, highHz - pitch + 1, pitch, false},
+        {"CWU text at the end", kCwu, Way::Text, highHz - pitch, pitch, true},
+        {"CWU text over it", kCwu, Way::Text, highHz - pitch + 1, pitch, false},
+    };
+    for (const At &at : ats) {
+        const std::string in = name + ", " + at.what;
+        caseName = in.c_str();
+        r.mode(at.mode);
+        simplexAt(r, at.hz);
+        spin(100);
+        REFUSED("");
+        // Asked as the console and MCP do, before Tune is on.
+        press(r, at.way);
+        spin(150);
+        if (at.way == Way::Text) CHECK(st.cwKeyerBusy() == at.sent);
+        else CHECK(st.moxActive() == at.sent);
+        REFUSED(at.sent ? "" : kOutsideText);
+        CHECK(paBit() == (at.sent || at.off == -600 || at.off == 600));
+        if (at.sent) SAME(sentHz(), int(at.hz) + at.off - 116000000);
+        letGo(r, at.way);
+        spin(150);
+        CHECK(!st.tuneEnabled());
+        // As TCI does: on, and then keyed.
+        if (at.way == Way::Tune) {
+            st.setTuneEnabled(true);
+            st.requestMox(true);
+            spin(150);
+            CHECK(st.moxActive() == at.sent && st.tuneEnabled() == at.sent);
+            REFUSED(at.sent ? "" : kOutsideText);
+            letGo(r, Way::Mox);
+            spin(150);
+            CHECK(!st.tuneEnabled());
+        }
+        if (at.way == Way::Tune && at.mode != kCwu) {     // voice is still there
+            press(r, Way::Mox);
+            spin(150);
+            CHECK(st.moxActive() && paBit() && !st.tuneEnabled());
+            REFUSED("");
+            SAME(sentHz(), int(at.hz) - 116000000);
+            letGo(r, Way::Mox);
+            spin(150);
+        }
+        spin(300);
+    }
+    // The pitch and the mode carry it over the end as well.
+    caseName = "xvtr-edges, pitch";
+    r.mode(kCwu);
+    simplexAt(r, highHz - 700);
+    CHECK(paBit());
+    st.setCwPitchHz(701);
+    CHECK(!paBit());
+    CHECK(!st.sendCw("E"));
+    REFUSED(kOutsideText);
+    st.setCwPitchHz(700);
+    REFUSED("");
+    CHECK(paBit());
+    caseName = "xvtr-edges, mode";
+    simplexAt(r, highHz);
+    CHECK(!paBit());
+    r.mode(kUsb);
+    CHECK(paBit());
+    // VFO A over the end, and CW inside: it goes through the transverter, which wants
+    // the PA off.
+    caseName = "xvtr-edges, from outside";
+    xv.two(true);
+    r.mode(kCwl);
+    simplexAt(r, highHz + 300);
+    CHECK(!paBit());
+    r.mode(kUsb);
+    CHECK(paBit());
+    st.setXvtrSlots(nullptr);
+}
+
+// HF, and one transverter, as they always were: no refusal, no wait, the PA where it was.
+static void xvtrNormal(Rig &r) {
+    r.st.setCwHangDelayMs(0);
+    r.st.setOcAccessory(OcAccessory::Off);
+    Slots xv(r);
+    auto &st = r.st;
+    const std::string name = caseName;
+    struct Use { const char *what; quint32 a, b; bool rpt; int xit; };
+    const std::vector<Use> uses = {
+        {"HF", k20, 0, false, 0},
+        {"HF split across", k40, k20, false, 0},
+        {"HF shift", 29640000, 29540000, true, 0},
+        {"HF XIT", k20, 0, false, 3000},
+        {"HF XIT off the band", 14349000, 0, false, 5000},
+        {"2 m", k2m, 0, false, 0},
+        {"2 m split", k2m, 144350000, false, 0},
+        {"2 m shift", 145700000, 145100000, true, 0},
+        {"2 m XIT", k2m, 0, false, -3000},
+        {"2 m, low end", 144000600, 0, false, 0},
+    };
+    for (const bool paOff : {false, true}) {
+        xv.two(paOff);
+        for (const Use &u : uses) {
+            const std::string in = name + ", " + u.what + (paOff ? ", PA off" : ", PA on");
+            caseName = in.c_str();
+            const bool pa = u.a < 50000000 || !paOff;
+            st.setXitEnabled(false);
+            r.mode(kUsb);
+            simplexAt(r, u.a);
+            if (u.b) splitAt(r, u.a, u.b);
+            st.setRptActive(u.rpt);
+            st.setXitOffsetHz(u.xit);
+            st.setXitEnabled(u.xit != 0);
+            const quint32 tx = quint32(int(u.b ? u.b : u.a) + u.xit);
+            CHECK(st.txFreqHz() == tx && paBit() == pa);    // at once
+            const int hz = u.a < 50000000 ? int(tx) : int(tx) - 116000000;
+            for (const Way way : {Way::Mox, Way::Tune, Way::Vox}) {
+                QElapsedTimer t; t.start();
+                press(r, way);
+                while (!lyra::wire::XmitBit && t.elapsed() < 500) spin(1);
+                CHECK(lyra::wire::XmitBit && t.elapsed() < (way == Way::Vox ? 120 : 60));   // VOX looks every 50 ms
+                spin(100);
+                CHECK(st.moxActive() && paBit() == pa);
+                SAME(sentHz(), hz - (way == Way::Tune ? 600 : 0));
+                REFUSED("");
+                letGo(r, way);
+                spin(kUpMs);
+                CHECK(paBit() == pa && !st.moxActive());
+            }
+            r.mode(kCwu);
+            CHECK(paBit() == pa);
+            r.radio.key(true);
+            CHECK((r.radio.rfDuring(60) > 0) == pa);
+            r.radio.key(false);
+            spin(500);
+            CHECK(st.sendCw("E"));
+            CHECK((r.radio.rfDuring(200) > 0) == pa);
+            REFUSED("");
+            spin(400);
+        }
+    }
+    SAME(r.timeouts, 0);
+    st.setXvtrSlots(nullptr);
+}
+
+// Rule 4: while transmitting, a change that would break these is refused, and it stops.
+static const char *const kStoppedText =
+    "Transmit stopped. That change affects a transverter, so make it on receive.";
+static void xvtrChanges(Rig &r, On on) {
+    auto &st = r.st;
+    st.setOcAccessory(OcAccessory::Off);
+    st.setCwHangDelayMs(0);
+    st.setCwKeyerSpeedWpm(5);                         // a mark lasts 720 ms
+    Slots xv(r);
+    lyra::ui::MemoryStore memories(nullptr, &st);
+    lyra::ui::MemoryStore::Preset shifted;
+    shifted.freq = 145500000;
+    shifted.offsetHz = 600000;
+    shifted.name = "shift";
+    memories.clearAll();
+    CHECK(memories.addPreset(shifted));
+    const std::string name = caseName;
+    const auto high = [&](bool on, double lo = 116e6) {
+        xv.all.setSlot(2, on, "2m high", 146e6, 148e6, lo, 0, false, false);
+    };
+    const auto low = [&](bool paOff = false, bool rxOnly = false, double lo = 116e6) {
+        xv.all.setSlot(0, true, "2m low", 144e6, 145999999, lo, 0, paOff, rxOnly);
+    };
+    const auto stored = [] {
+        QSettings s;
+        QString all;
+        for (const QString &k : s.allKeys())
+            if (k.contains("xvtr/") || k.contains("xit") || k.contains("rptActive") || k.contains("splitEnabled")
+                || k.contains("vfoBHz") || k.contains("freqHz") || k.contains("rx2FreqHz"))
+                all += k + '=' + s.value(k).toString() + '\n';
+        return all;
+    };
+    const auto state = [&] {
+        QString s = QString("%1 %2 %3 %4 %5 %6 %7 %8").arg(st.rx1FreqHz()).arg(st.vfoBHz()).arg(st.rx2FreqHz())
+            .arg(st.txFreqHz()).arg(st.splitEnabled()).arg(st.rptActive()).arg(st.xitEnabled()).arg(st.xitOffsetHz());
+        for (int i = 0; i < 3; ++i)
+            s += QString(" %1.%2.%3.%4.%5").arg(xv.all.slotEnabled(i)).arg(xv.all.slotLoHz(i), 0, 'f', 0)
+                .arg(xv.all.slotRfHiHz(i), 0, 'f', 0).arg(xv.all.slotDisablePa(i)).arg(xv.all.slotRxOnly(i));
+        return s;
+    };
+    struct Change { const char *what; bool refused; std::function<void()> before, now; };
+    const std::vector<Change> changes = {
+        {"split on, to HF", true, [&] { simplexAt(r, k2m); st.setVfoBHz(k20); }, [&] { st.setSplitEnabled(true); }},
+        {"split off, PA on", true, [&] { xv.seventy(true); splitAt(r, k2m, k70); }, [&] { st.setSplitEnabled(false); }},
+        {"XIT on", true, [&] { simplexAt(r, 147997000); st.setXitOffsetHz(5000); }, [&] { st.setXitEnabled(true); }},
+        {"XIT off", true, [&] { splitAt(r, k2m, 147990000); st.setXitOffsetHz(-5000); st.setXitEnabled(true);
+                                st.setVfoBHz(148003000); }, [&] { st.setXitEnabled(false); }},
+        {"XIT offset", true, [&] { simplexAt(r, 147997000); st.setXitOffsetHz(500); st.setXitEnabled(true); },
+         [&] { st.setXitOffsetHz(5000); }},
+        {"VFO B out", true, [&] { splitAt(r, k2m, 144350000); }, [&] { st.setVfoBHz(k20); }},
+        {"RX2 out", true, [&] { splitAt(r, k2m, 144350000); st.setSubEnabled(true); }, [&] { st.setRx2FreqHz(k20); }},
+        {"VFO A in", true, [&] { splitAt(r, k20, 14060000); }, [&] { st.setRx1FreqHz(k2m); }},
+        {"VFO A out, PA on", true, [&] { xv.two(true); splitAt(r, k2m, k70); }, [&] { st.setRx1FreqHz(k20); }},
+        {"VFO A out, simplex, PA on", true, [&] { xv.two(true); simplexAt(r, k2m); }, [&] { st.setRx1FreqHz(k20); }},
+        {"repeater on", true, [&] { splitAt(r, k2m, k70); }, [&] { st.setRptActive(true); }},
+        {"VFO B in a shift", true, [&] { low(); high(true, 117e6); splitAt(r, 145500000, 145100000); st.setRptActive(true); },
+         [&] { st.setVfoBHz(146100000); }},
+        {"memory", true, [&] { low(); high(true, 117e6); simplexAt(r, 145400000); }, [&] { memories.recall(0); }},
+        {"one-click jump", true, [&] { splitAt(r, k20, 14060000); },
+         [&] { if (!st.txBlocksBandJump(k2m)) st.setRx1FreqHz(k2m); }},
+        {"console's jump, VFO B", true, [&] { splitAt(r, k2m, 144350000); },
+         [&] { if (!st.txBlocksJumpFrom(st.vfoBHz(), k20)) st.setVfoBHz(k20); }},
+        {"slot off", true, [&] { low(); high(true); splitAt(r, 145500000, 146500000); }, [&] { high(false); }},
+        {"slot receive only", true, [&] { simplexAt(r, k2m); }, [&] { xv.two(false, true); }},
+        {"slot PA on", true, [&] { xv.two(true); simplexAt(r, k2m); }, [&] { xv.two(false); }},
+        {"slot's offset in a shift", true, [&] { low(); high(true); splitAt(r, 145500000, 146100000); st.setRptActive(true); },
+         [&] { high(true, 117e6); }},
+        {"slot put under VFO A", true, [&] { xv.off(0); splitAt(r, k2m, k20); }, [&] { xv.two(); }},
+        // And these change nothing about it.
+        {"VFO A in the slot", false, [&] { simplexAt(r, k2m); }, [&] { st.setRx1FreqHz(144310000); }},
+        {"VFO B in the slot", false, [&] { splitAt(r, k2m, 144350000); }, [&] { st.setVfoBHz(144360000); }},
+        {"split on in the slot", false, [&] { simplexAt(r, k2m); st.setVfoBHz(144350000); }, [&] { st.setSplitEnabled(true); }},
+        {"split off in the slot, PA off", false, [&] { xv.two(true); splitAt(r, k2m, 144350000); },
+         [&] { st.setSplitEnabled(false); }},
+        {"XIT in the slot", false, [&] { simplexAt(r, k2m); st.setXitOffsetHz(5000); }, [&] { st.setXitEnabled(true); }},
+        {"shift between two that are the same", false,
+         [&] { low(); high(true); splitAt(r, 145500000, 145100000); st.setRptActive(true); }, [&] { st.setXitOffsetHz(100); }},
+        {"another slot", false, [&] { simplexAt(r, k2m); }, [&] { xv.seventy(true, true); }},
+        {"HF split on", false, [&] { simplexAt(r, k20); st.setVfoBHz(14060000); }, [&] { st.setSplitEnabled(true); }},
+        {"HF VFO A", false, [&] { splitAt(r, k20, 14060000); }, [&] { st.setRx1FreqHz(k40); }},
+        {"HF XIT", false, [&] { simplexAt(r, k20); st.setXitOffsetHz(5000); }, [&] { st.setXitEnabled(true); }},
+        {"HF shift", false, [&] { splitAt(r, 29640000, 29540000); }, [&] { st.setRptActive(true); }},
+        {"a slot, on HF", false, [&] { simplexAt(r, k20); }, [&] { xv.two(true, true); }},
+    };
+    const bool cw = on == On::Key || on == On::Text;
+    for (const Change &c : changes) {
+        const std::string in = name + ", " + c.what;
+        caseName = in.c_str();
+        r.mode(cw ? kCwu : kUsb);
+        st.setXitEnabled(false);
+        st.setXitOffsetHz(0);
+        st.setSubEnabled(false);
+        simplexAt(r, k20);
+        xv.two();
+        xv.seventy();
+        xv.off(2);
+        c.before();
+        spin(200);
+        const bool pa = paBit();
+        const auto start = [&] {
+            if (on == On::Mox) press(r, Way::Mox);
+            else if (on == On::Tune) press(r, Way::Tune);
+            else if (on == On::Key) r.radio.key(true);
+            else CHECK(st.sendCw("TTTTTTTTTT"));
+            spin(150);
+            CHECK((r.radio.rfDuring(80) > 0) == pa);
+            REFUSED("");
+        };
+        start();
+        const QString was = state(), saved = stored();
+        c.now();
+        CHECK((state() == was) == c.refused);
+        CHECK((stored() == saved) == c.refused);
+        REFUSED(c.refused ? kStoppedText : "");
+        for (int i = 0; i < 120 && !pa; ++i) { CHECK(!paBit()); spin(1); }
+        if (c.refused) {
+            spin(pa ? 120 : 1);
+            CHECK(!st.moxActive() && !lyra::wire::XmitBit && !st.tuneEnabled() && !st.cwKeyerBusy());
+            SAME(r.radio.rfDuring(400), 0);           // a key that is still down as well
+            CHECK(state() == was);
+            REFUSED(kStoppedText);
+            r.radio.key(false);
+            letGo(r, Way::Mox);
+            spin(kUpMs);
+            CHECK(paBit() == pa);
+            start();                                  // as before, and told no longer
+            letGo(r, Way::Mox);
+            st.abortCw();
+            r.radio.key(false);
+            spin(kUpMs + 200);
+            c.now();                                  // on receive it is let in
+            CHECK(state() != was);
+        } else {
+            CHECK(on == On::Mox || on == On::Tune ? st.moxActive() : true);
+            if (pa) CHECK(r.radio.rfDuring(100) > 0);
+            letGo(r, Way::Mox);
+            st.abortCw();
+            r.radio.key(false);
+            spin(kUpMs + 200);
+        }
+    }
+    // What the operator was told goes with the next press, or in a while.
+    if (on == On::Mox) {
+        caseName = "xvtr-changes-mox, told";
+        r.mode(kUsb);
+        xv.two();
+        simplexAt(r, k2m);
+        st.setVfoBHz(k20);
+        press(r, Way::Mox);
+        spin(150);
+        st.setSplitEnabled(true);
+        REFUSED(kStoppedText);
+        spin(150);
+        st.setTxEnabled(false);
+        press(r, Way::Mox);
+        REFUSED("TX is off. Turn it on to transmit.");
+        letGo(r, Way::Mox);
+        st.setTxEnabled(true);
+        REFUSED("");
+        press(r, Way::Mox);
+        spin(150);
+        st.setSplitEnabled(true);
+        spin(9000);
+        REFUSED(kStoppedText);
+        spin(1500);
+        REFUSED("");
+    }
+    memories.clearAll();
+    st.setXvtrSlots(nullptr);
+}
+
+// What can't be refused, as it isn't the stream's to say: the mode and the pitch.  And
+// Tune under MOX.
+static void xvtrMoves(Rig &r) {
+    auto &st = r.st;
+    st.setOcAccessory(OcAccessory::Off);
+    st.setCwHangDelayMs(0);
+    st.setCwKeyerSpeedWpm(5);
+    Slots xv(r);
+    st.setCwPitchHz(700);
+    const auto stopped = [&](const char *why) {
+        spin(100);
+        CHECK(!st.moxActive() && !lyra::wire::XmitBit && !st.tuneEnabled() && !st.cwKeyerBusy());
+        SAME(r.radio.rfDuring(200), 0);
+        REFUSED(why);
+    };
+    for (const bool key : {false, true}) {
+        caseName = key ? "xvtr-moves, pitch, KEY jack" : "xvtr-moves, pitch, text";
+        r.mode(kCwu);
+        simplexAt(r, 147999300);
+        if (key) r.radio.key(true);
+        else CHECK(st.sendCw("TTTTTTTTTT"));
+        spin(150);
+        CHECK(r.radio.rfDuring(80) > 0);
+        st.setCwPitchHz(701);
+        CHECK(!paBit());                              // before the oscillator moves
+        stopped(kOutsideText);
+        st.setCwPitchHz(700);
+        if (key) {
+            SAME(r.radio.rfDuring(200), 0);
+            REFUSED(kHeldText);
+            r.radio.key(false);
+        }
+        spin(kUpMs);
+        REFUSED("");
+        CHECK(paBit());
+        spin(500);
+    }
+    caseName = "xvtr-moves, mode";
+    r.mode(kUsb);
+    simplexAt(r, 148000000);
+    press(r, Way::Mox);
+    spin(150);
+    CHECK(r.radio.rfDuring(80) > 0);
+    r.mode(kCwu);
+    CHECK(!paBit());
+    stopped(kOutsideText);
+    letGo(r, Way::Mox);
+    r.mode(kUsb);
+    spin(100);
+    REFUSED("");
+    CHECK(paBit());
+
+    caseName = "xvtr-moves, Tune under MOX";
+    simplexAt(r, 144000000);
+    press(r, Way::Mox);
+    spin(150);
+    st.setTuneEnabled(true);
+    CHECK(!st.tuneEnabled());
+    SAME(sentHz(), 28000000);
+    stopped(kStoppedText);
+    letGo(r, Way::Mox);
+
+    // With VFO A out of it only what is sent is in the slot, which wants the PA off.  The
+    // mode takes it out: the PA doesn't come back under the key.
+    caseName = "xvtr-moves, PA under the key";
+    xv.two(true);
+    r.mode(kCwl);
+    simplexAt(r, 148000300);
+    CHECK(!paBit());
+    r.radio.key(true);
+    spin(200);
+    r.mode(kUsb);
+    for (int i = 0; i < 300; ++i) { CHECK(!paBit()); spin(1); }
+    SAME(r.radio.rfDuring(100), 0);
+    r.radio.key(false);
+    spin(kUpMs);
+    CHECK(paBit());
+    st.setXvtrSlots(nullptr);
+}
+
+// A straight key or a dash paddle on a line that always reads high: only its RF shows it.
+static void xvtrStuck(Rig &r) {
+    auto &st = r.st;
+    st.setOcAccessory(OcAccessory::Off);
+    Slots xv(r);
+    r.mode(kCwu);
+    simplexAt(r, k2m);
+    st.setVfoBHz(k20);
+    spin(300);
+    r.radio.dash = true;
+    spin(300);
+    CHECK(r.radio.rfDuring(100) > 0);
+    st.setSplitEnabled(true);
+    CHECK(!st.splitEnabled());
+    REFUSED(kStoppedText);
+    spin(30);
+    SAME(r.radio.rfDuring(3000), 0);
+    r.radio.dash = false;
+    spin(300);
+    st.setTxEnabled(false);
+    st.setTxEnabled(true);
+    spin(100);
+    r.radio.dash = true;
+    CHECK(r.radio.rfDuring(200) > 0);
+    r.radio.dash = false;
+    st.setXvtrSlots(nullptr);
+}
+
+// The foot switch, a TCI program, and Protocol 2, which has no PA bit here.
+static void xvtrWays(Rig &r) {
+    auto &st = r.st;
+    st.setOcAccessory(OcAccessory::Off);
+    Slots xv(r);
+    lyra::ui::TciServer tci(nullptr, &st, nullptr, nullptr);   // never started: no socket
+    const auto line = [&](const char *s) {
+        QMetaObject::invokeMethod(&tci, "onTextMessage", Qt::DirectConnection, Q_ARG(QString, QString::fromLatin1(s)));
+    };
+    caseName = "xvtr-ways, foot switch";
+    st.setHwPttEnabled(true);
+    r.mode(kUsb);
+    simplexAt(r, k2m);
+    st.setVfoBHz(k20);
+    spin(300);
+    r.radio.foot = true;
+    spin(300);
+    CHECK(st.moxActive());
+    st.setSplitEnabled(true);
+    CHECK(!st.splitEnabled());
+    REFUSED(kStoppedText);
+    spin(700);
+    CHECK(!st.moxActive());                           // still down
+    SAME(r.radio.rfDuring(300), 0);
+    r.radio.foot = false;
+    spin(kUpMs);
+    r.radio.foot = true;
+    spin(400);
+    CHECK(st.moxActive());
+    REFUSED("");
+    r.radio.foot = false;
+    spin(kUpMs);
+    st.setHwPttEnabled(false);
+
+    caseName = "xvtr-ways, TCI";
+    press(r, Way::Tci);
+    spin(150);
+    CHECK(st.moxActive());
+    line("split_enable:0,true;");
+    CHECK(!st.splitEnabled());
+    spin(120);
+    CHECK(!st.moxActive());
+    REFUSED(kStoppedText);
+    letGo(r, Way::Tci);
+    spin(100);
+
+    caseName = "xvtr-ways, Protocol 2";
+    r.radio.tick.stop();
+    st.setP2DrivePath(true);
+    st.setP2CwHost(true);
+    st.setSplitEnabled(true);
+    press(r, Way::Mox);
+    spin(150);
+    CHECK(!st.moxActive());
+    REFUSED(kOutsideText);
+    letGo(r, Way::Mox);
+    st.setSplitEnabled(false);
+    REFUSED("");
+    press(r, Way::Mox);
+    spin(150);
+    CHECK(st.moxActive());
+    st.setSplitEnabled(true);
+    CHECK(!st.splitEnabled());
+    spin(120);
+    CHECK(!st.moxActive());
+    REFUSED(kStoppedText);
+    letGo(r, Way::Mox);
+    st.setP2CwHost(false);
+    st.setP2DrivePath(false);
+    st.setXvtrSlots(nullptr);
+}
+
+// MCP's client is told the same, by the usual refusal.
+static void xvtrMcp(Rig &r) {
+    r.st.setOcAccessory(OcAccessory::Off);
+    Slots xv(r);
+    auto &st = r.st;
+    lyra::mcp::EngineServices services;
+    services.stream = &st;
+    lyra::mcp::EngineTxPort port(services);
+    lyra::mcp::TxGuard guard(&port);
+    guard.setAllowed(true);
+    struct Quiet : lyra::mcp::TxPort {                // the engine's answer, in a radio that streams
+        lyra::mcp::EngineTxPort &from;
+        explicit Quiet(lyra::mcp::EngineTxPort &p) : from(p) {}
+        Radio radio() const override {
+            Radio x = from.radio();
+            x.streaming = x.consoleTxLive = true;
+            x.mode = "USB";
+            x.drivePct = x.tuneDrivePct = x.cwDrivePct = 5;
+            x.bandProblem = x.twoToneBandProblem = QString();
+            return x;
+        }
+        void keyDown(lyra::mcp::TxKind, const QString &) override {}
+        void unkeyAll() override {}
+        void releaseOwn(lyra::mcp::TxKind) override {}
+    } quiet(port);
+    lyra::mcp::TxGuard asks(&quiet);
+    asks.setAllowed(true);
+    using lyra::mcp::TxKind;
+    const auto says = [&](TxKind kind, const char *why, int line) {
+        const auto o = asks.refusal(kind);
+        const QString message = o.value("message").toString();
+        ++checks;
+        if (message == QLatin1String(why) && o.value("error").toString() == (*why ? "tx_lockout" : "")) return;
+        std::printf("FAIL [%s] line %d  MCP said '%s'\n", caseName, line, message.toUtf8().constData());
+        ++failures;
+    };
+    r.mode(kUsb);
+    simplexAt(r, k2m);
+    says(TxKind::Mox, "", __LINE__);
+    says(TxKind::Tune, "", __LINE__);
+    splitAt(r, k2m, k20);
+    says(TxKind::Mox, kOutsideText, __LINE__);
+    says(TxKind::Tune, kOutsideText, __LINE__);
+    splitAt(r, k2m, k70);
+    says(TxKind::Mox, "", __LINE__);
+    st.setRptActive(true);
+    says(TxKind::Mox, kShiftText, __LINE__);
+    st.setRptActive(false);
+    xv.two(false, true);
+    says(TxKind::Mox, kRxOnlyText, __LINE__);
+    xv.two();
+    simplexAt(r, 144000000);                          // only Tune leaves the slot there
+    says(TxKind::Mox, "", __LINE__);
+    says(TxKind::Tune, kOutsideText, __LINE__);
+    st.setConvertLockout(true);
+    says(TxKind::Mox, "a TX lockout is on", __LINE__);
+    st.setConvertLockout(false);
+    REFUSED("");                                      // the operator pressed nothing
+    st.setXvtrSlots(nullptr);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     qputenv("QT_QPA_PLATFORM", "offscreen");
@@ -3087,6 +6048,12 @@ int main(int argc, char **argv) {
 
     const std::string c = argv[1];
     if (c == "startup-inhibit") QSettings().setValue("tx/inhibit", true);
+    const bool saved = c == "filter-saved";
+    if (saved) {
+        QSettings().setValue("rx/freqHz", k40);
+        QSettings().setValue("tx/vfoBHz", k20);
+        QSettings().setValue("tx/splitEnabled", true);
+    }
     lyra::wire::prn = new lyra::wire::RadioNet();
     lyra::wire::prbpfilter = new lyra::wire::RbpFilter();
     lyra::wire::prbpfilter2 = new lyra::wire::RbpFilter2();
@@ -3094,8 +6061,8 @@ int main(int argc, char **argv) {
     Radio radio;
     Rig r{st, radio};
     QObject::connect(&st, &HL2Stream::txTimeoutFired, &st, [&r] { ++r.timeouts; });
-    st.setRx1FreqHz(14030000);
-    st.setTxFreqHz(14030000);
+    if (!saved) st.setRx1FreqHz(14030000);
+    if (!saved) st.setTxFreqHz(14030000);
     st.setTxEnabled(true);
     if (c != "startup-inhibit") st.setTxInhibit(false);
     st.setPaEnabled(true);
@@ -3210,6 +6177,7 @@ int main(int argc, char **argv) {
     else if (c == "leave-cw-stopped") leaveCwStopped(r);
     else if (c == "eleven-text") elevenText(r);
     else if (c == "p2-text") p2Text(r);
+    else if (c == "p2-text-after-mox") p2TextAfterMox(r);
     else if (c == "connect-frames") connectFrames(r);
     else if (c == "end-tx-off") endWithKey(r, End::TxOff);
     else if (c == "end-inhibit") endWithKey(r, End::Inhibit);
@@ -3221,14 +6189,66 @@ int main(int argc, char **argv) {
     else if (c == "foot-bounces") footBounces(r);
     else if (c == "lock-order") lockOrder(r);
     else if (c == "typing-again") typingAgain(r);
+    else if (c == "filter-rows") filterRows(r);
+    else if (c == "filter-offsets") filterOffsets(r);
+    else if (c == "filter-text") filterText(r);
+    else if (c == "filter-keyjack") filterKeyJack(r);
+    else if (c == "filter-ends") filterEnds(r);
+    else if (c == "filter-mox") filterMox(r);
+    else if (c == "filter-foot") filterFoot(r);
+    else if (c == "filter-changes-mox") filterChanges(r, On::Mox);
+    else if (c == "filter-changes-tune") filterChanges(r, On::Tune);
+    else if (c == "filter-changes-key") filterChanges(r, On::Key);
+    else if (c == "filter-changes-text") filterChanges(r, On::Text);
+    else if (c == "filter-settle") filterSettle(r, true);
+    else if (c == "filter-settle-band") filterSettle(r, false);
+    else if (c == "filter-cancel") filterCancel(r);
+    else if (c == "filter-mox-gap") filterMoxGap(r, false);
+    else if (c == "filter-mox-gap-split") filterMoxGap(r, true);
+    else if (c == "filter-mox-time") filterMoxTime(r);
+    else if (c == "filter-back") filterBack(r);
+    else if (c == "filter-recall") filterRecall(r);
+    else if (c == "stuck-filter") filterStuck(r);
+    else if (c == "filter-told") filterTold(r);
+    else if (c == "filter-leave-cw") filterLeaveCw(r);
+    else if (c == "filter-later") filterLater(r);
+    else if (c == "filter-one-frequency") filterOneFrequency(r);
+    else if (c == "filter-saved") filterSaved(r);
+    else if (c == "filter-p2") filterP2(r);
+    else if (c == "gap-messages") gapMessages(r);
+    else if (c == "gap-ten") gapTen(r);
+    else if (c == "gap-speeds") gapSpeeds(r);
+    else if (c == "gap-queue") gapQueue(r);
+    else if (c == "gap-stop") gapStop(r);
+    else if (c == "gap-hold") gapHold(r);
+    else if (c == "gap-typed") gapTyped(r);
+    else if (c == "gap-tci") gapTci(r);
+    else if (c == "send-result") sendResult(r);
     else if (c == "host-keyed") hostKeyed(r);
     else if (c == "zero-text") zeroText(r);
     else if (c == "zero-key") zeroKey(r);
     else if (c == "zero-tune") zeroTune(r);
     else if (c == "zero-fold") zeroFold(r);
+    else if (c == "zero-filter") zeroFilter(r);
     else if (c == "zero-connect") zeroConnect(r);
     else if (c == "zero-p2") zeroP2(r);
     else if (c.rfind("lna-", 0) == 0) autoLna(r, c.substr(4));
+    else if (c == "xvtr-outside") xvtrOutside(r);
+    else if (c == "xvtr-two") xvtrTwo(r);
+    else if (c == "xvtr-shift") xvtrShift(r);
+    else if (c == "xvtr-edges") xvtrEdges(r);
+    else if (c == "xvtr-normal") xvtrNormal(r);
+    else if (c == "xvtr-mcp") xvtrMcp(r);
+    else if (c == "xvtr-changes-mox") xvtrChanges(r, On::Mox);
+    else if (c == "xvtr-changes-tune") xvtrChanges(r, On::Tune);
+    else if (c == "xvtr-changes-key") xvtrChanges(r, On::Key);
+    else if (c == "xvtr-changes-text") xvtrChanges(r, On::Text);
+    else if (c == "xvtr-moves") xvtrMoves(r);
+    else if (c == "xvtr-ways") xvtrWays(r);
+    else if (c == "stuck-xvtr") xvtrStuck(r);
+    else if (c == "rekey-swr") rekey(r, Cut::Swr);
+    else if (c == "rekey-floor") rekey(r, Cut::Floor);
+    else if (c == "rekey-watts") rekey(r, Cut::Watts);
     else return 2;
 
     std::printf("cw_protection %s: %d checks, %d failed\n", argv[1], checks, failures);

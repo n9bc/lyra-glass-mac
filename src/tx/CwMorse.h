@@ -39,8 +39,8 @@ struct CwElement {
 // (5..100) and `weightPct` (10..90, 50 = neutral). Letters are
 // case-folded to upper; characters with no morse mapping are skipped
 // (no spurious keying). Runs of spaces collapse to a single inter-
-// word gap. The list begins with a mark and never has a trailing gap
-// (the keyer owns PTT lead/tail timing, not this list).
+// word gap. The list begins with a mark; it ends with one too, or with a
+// word gap when a space follows the last character.
 std::vector<CwElement> cwTextToElements(const std::string& text,
                                         int wpm,
                                         int weightPct = 50);

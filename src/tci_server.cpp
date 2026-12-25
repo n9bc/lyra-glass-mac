@@ -1584,6 +1584,17 @@ void TciServer::onTextMessage(const QString &raw) {
     } else {
         cmd = msg.toUpper();
     }
+    if (cmd == QLatin1String("CW_MACROS") && args.size() >= 2) {
+        // Its spaces are word gaps, also those at the ends, cut off above: only
+        // what ends the line goes.
+        QString text = raw.mid(raw.indexOf(QLatin1Char(',')) + 1);
+        while (text.endsWith(QLatin1Char('\n')) || text.endsWith(QLatin1Char('\r'))) text.chop(1);
+        if (text.trimmed().endsWith(QLatin1Char(';'))) {
+            text.truncate(text.lastIndexOf(QLatin1Char(';')));
+            while (text.endsWith(QLatin1Char(';'))) text.chop(1);
+        }
+        args = {args[0], text};
+    }
     dispatch(ws, cmd, withoutRxSets(cmd, args));
 }
 
@@ -2188,9 +2199,9 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
     // #105 CW-4 — host CW keying over TCI.  Verified against the EESDR TCI
     // protocol spec (docs/TCI Protocol.pdf §3.2) + Thetis TCIServer.cs +
     // SDRLogger+ (hamlog/main.py).  Routes into the CW-3 host keyer; no-op
-    // outside CW mode (HL2Stream::sendCw gates on txMode).  sendCw/abortCw
-    // are marshalled to the stream thread (both Q_INVOKABLE) so the keyer
-    // is only ever touched there — no race vs the QML console's sendCw.
+    // outside CW mode (HL2Stream::sendCw gates on txMode).  All of it is
+    // called straight away, on the thread this shares with the stream: queued,
+    // a macro came after the cw_msg behind it, and a stop waited its turn.
     //
     // Reserved-char un-escape (spec §3.2.1): clients replace : , ; in macro
     // text with ^ ~ * so they don't break protocol framing — convert back.
@@ -2211,8 +2222,7 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
         return;
     }
     if (cmd == QStringLiteral("CW_MACROS_STOP")) {         // immediate stop (spec §3.2.2)
-        if (stream_)
-            QMetaObject::invokeMethod(stream_, "abortCw", Qt::QueuedConnection);
+        if (stream_) stream_->abortCw();
         return;
     }
     if (cmd == QStringLiteral("CW_MACROS")) {
@@ -2222,10 +2232,7 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
         // prosign; < and > step the speed 5 WPM for the letters after them.
         if (stream_ && args.size() >= 2) {
             const QString text = cwUnescape(args.mid(1).join(QLatin1Char(',')));
-            if (!text.isEmpty())
-                QMetaObject::invokeMethod(stream_, "sendCw",
-                                          Qt::QueuedConnection,
-                                          Q_ARG(QString, text));
+            if (!text.isEmpty()) stream_->sendCwMacro(text);
         }
         return;
     }
@@ -2437,7 +2444,7 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
             // carrier armed for the next MOX.  Keys as Manual on the wire,
             // as the console's Tune button does.
             using lyra::engine::txrules::Source;
-            if (!stream_->keyDownAllowed(Source::Tci, true)) return;
+            if (!stream_->keyDownAllowed(Source::Tci, /*cw=*/false, /*tune=*/true)) return;
             stream_->setTuneEnabled(true);
             stream_->requestMox(true, lyra::ipc::HL2Stream::PttSource::Manual, Source::Tci);
         } else {

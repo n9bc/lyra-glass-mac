@@ -9,6 +9,7 @@
 #include <QSettings>
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace lyra::ui {
 
@@ -163,6 +164,8 @@ void XvtrSlots::setSlot(int i, bool enabled, const QString &name,
                         double errorHz, bool disablePa, bool rxOnly) {
     if (!valid(i)) return;
     Slot &sl = slots_[i];
+    const Slot was = sl;
+    const auto pins = stream_ ? stream_->filterPins() : lyra::engine::txrules::FilterPins{};
     sl.enabled   = enabled;
     sl.name      = name.left(12);
     sl.rfLoHz    = clampHz(rfLoHz);
@@ -175,6 +178,17 @@ void XvtrSlots::setSlot(int i, bool enabled, const QString &name,
     sl.rxOnly    = rxOnly;
     if (sl.lastHz < sl.rfLoHz || sl.lastHz > sl.rfHiHz) {
         sl.lastHz = (sl.rfLoHz + sl.rfHiHz) / 2;
+    }
+    // Asked with the slot as it was: a refusal can stop what is on the air, and that looks.
+    if (stream_) {
+        const QString what = QStringLiteral("transverter change");
+        const auto pinsAfter = stream_->filterPins();
+        const auto after = stream_->xvtrTx();
+        const Slot want = std::exchange(sl, was);
+        // A slot has filter rows of its own: over the frequency in use it would switch them.
+        if (stream_->xvtrChangeRefused(what, after) || stream_->filterChangeRefused(what, pins, pinsAfter))
+            return;
+        sl = want;
     }
     persist(i);
     emit slotsChanged();
@@ -317,9 +331,10 @@ int XvtrSlots::ddsHz(qint64 rfHz) const {
     return lyra::xvtr::ddsHz(rfHz, slots_[i].loHz, slots_[i].errorHz);
 }
 
-bool XvtrSlots::disablePaForRf(quint32 rfHz) const {
-    const int i = matchingSlot(static_cast<qint64>(rfHz));
-    return i >= 0 && slots_[i].disablePa;
+lyra::engine::txrules::XvtrEnd XvtrSlots::txEnd(qint64 rfHz) const {
+    const int i = matchingSlot(rfHz);
+    if (i < 0) return {};
+    return {i, double(slots_[i].loHz + slots_[i].errorHz), slots_[i].disablePa, slots_[i].rxOnly};
 }
 
 void XvtrSlots::rememberRx1() {
@@ -330,11 +345,6 @@ void XvtrSlots::rememberRx1() {
     if (slots_[i].lastHz == hz) return;
     slots_[i].lastHz = hz;
     persist(i);
-}
-
-bool XvtrSlots::rxOnlyForRf(quint32 rfHz) const {
-    const int i = matchingSlot(static_cast<qint64>(rfHz));
-    return i >= 0 && slots_[i].rxOnly;
 }
 
 } // namespace lyra::ui
