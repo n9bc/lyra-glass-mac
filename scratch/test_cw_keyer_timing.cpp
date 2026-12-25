@@ -13,6 +13,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef __APPLE__
+#include <sys/resource.h>
+#endif
 
 using Clock = std::chrono::steady_clock;
 using Ms = std::chrono::duration<double, std::milli>;
@@ -63,6 +66,9 @@ static void onTime(const std::string &text, int wpm) {
 }
 
 int main() {
+#ifdef __APPLE__
+    setpriority(PRIO_DARWIN_PROCESS, 0, 0);   // a background job's policy makes timers up to 100 ms late
+#endif
     onTime("PARIS", 20);
     onTime("PARIS PARIS PARIS PARIS", 60);
     return failures ? 1 : 0;
