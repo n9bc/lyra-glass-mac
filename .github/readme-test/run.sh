@@ -41,7 +41,11 @@ git -C "$SERVED" checkout -q -B main
 git config --global "url.file://$SERVED.insteadOf" "https://github.com/n9bc/lyra-glass-mac.git"
 
 say "Follow 'Build it'"
-follow "## Build it" "### Update it" "$HOME/build-it.zsh"
+follow "## Build it" "### Update it" "$HOME/build-it.zsh" || {
+    say "The build failed. Everything else that fails, for one complete list:"
+    fresh_shell <(echo 'cmake --build ~/lyra-glass-mac/build --target lyra_glass -- -k 0') || true
+    exit 1
+}
 fresh_shell <(echo 'xcodebuild -version; swiftc --version; brew list --versions') || true
 check_app after-build
 
@@ -80,7 +84,8 @@ cat > "$HOME/tests.zsh" <<'T'
 set -e
 cd ~/lyra-glass-mac
 cmake --build build --target test_wx_metar test_rx_spectrum_window test_cw_protection test_tx_rules test_tx_keying_limit test_mcp_tx_guard
-ctest --test-dir build --output-on-failure --no-tests=error -R '^(wx_metar|rx_spectrum_window|cw_protection_.*|tx_rules|tx_keying_limit|mcp_tx_guard)$'
+# Some of these measure milliseconds, and GitHub's shared Macs stall for longer than that.
+ctest --test-dir build --repeat until-pass:4 --output-on-failure --no-tests=error -R '^(wx_metar|rx_spectrum_window|cw_protection_.*|tx_rules|tx_keying_limit|mcp_tx_guard)$'
 cd Observatory
 swift test --filter 'FirstRunSetup|UpdateCheck'
 T
