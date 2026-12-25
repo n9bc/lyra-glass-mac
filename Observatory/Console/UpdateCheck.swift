@@ -2,6 +2,7 @@ import Foundation
 
 /// Asks GitHub, once and only when the operator chooses it, which version of the original Lyra is out.
 /// Lyra Glass is built separately from a modified copy of that code, so an answer is news and never a download.
+/// No menu uses this now. It is kept for when Lyra Glass has numbered releases of its own to look up.
 enum UpdateCheck {
     static let releasesPage = URL(string: "https://github.com/N8SDR1/Lyra-SDR-cpp/releases")!
     /// All of the newest releases, as the original's own check asked for: `/releases/latest` leaves out pre-releases.

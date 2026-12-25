@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import Observatory
 
-/// "Check for Updates…": reading GitHub's answer and saying what it means. Nothing here uses the network.
+/// The version check, which no menu uses now: reading GitHub's answer and saying what it means. Nothing here uses the network.
 @MainActor
 struct UpdateCheckTests {
     private typealias V = UpdateCheck.Version

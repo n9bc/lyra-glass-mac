@@ -135,10 +135,11 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_PREFIX_PA
 cmake --build build --target lyra_glass -j8
 ```
 
-**Check for Updates**, in the Lyra Glass menu, only tells you about new versions of Rick's original Lyra. It doesn't download anything or update Lyra Glass.
+**Lyra Glass on GitHub**, in the Lyra Glass menu, opens this page, so you can see what has changed.
 
 ## What's unfinished
 
+- **CW transmit is still being worked on.** Try it into a dummy load before you use it on the air.
 - PureSignal and the antenna sweep have not been tested on a radio in Lyra Glass.
 - Radios other than the Hermes Lite 2 have not been tried.
 

@@ -293,4 +293,4 @@ In the spectrum:
 - **I lost a card**: pick it in View. If a layout changed your cards, use Undo the Last Layout Change.
 - **Wrong time on contacts**: use Check This Mac's Clock, in the Radio menu.
 - **Reporting a problem**: Show Diagnostic File in Finder, in the Radio menu, finds the file that says what the program was doing. It is not your logbook.
-- **Looking for a new version**: Check for Updates, in the Lyra Glass menu, looks up the newest version of the original Lyra. Nothing is downloaded, and Lyra Glass itself doesn't change.
+- **Looking for a new version**: Lyra Glass on GitHub, in the Lyra Glass menu, opens the program's page in your browser.
