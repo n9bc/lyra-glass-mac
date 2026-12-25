@@ -83,6 +83,8 @@ private:
     void applyRx2GroundBit(bool) {}
     void updateOcPattern(bool) {}
     void syncPaHold_() {}
+    void syncDriveByte_() {}
+    void disarmTestSignals_() {}
     void setInjectTxIq(bool on) { inject = on; }
 
     void fsmAdvance();

@@ -6,6 +6,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstring>
+#include <utility>
 
 namespace lyra::tx {
 
@@ -42,8 +43,10 @@ void CwKeyer::emitTextLocked() {
     onTextFn_(committedText_, pend);
 }
 
-bool CwKeyer::send(const std::string& text, int wpm, int weightPct, Gap before) {
+bool CwKeyer::send(const std::string& text, int wpm, int weightPct, Gap before,
+                   const void* owner) {
     PendingChar msg;
+    msg.owner = owner;
     msg.kind  = PendingChar::Kind::Whole;
     msg.wpm   = wpm;
     msg.elems = cwTextToElements(text, wpm, weightPct);
@@ -61,7 +64,7 @@ bool CwKeyer::send(const std::string& text, int wpm, int weightPct, Gap before) 
     return true;
 }
 
-void CwKeyer::space(int wpm) {
+void CwKeyer::space(int wpm, const void* owner) {
     {
         std::lock_guard<std::mutex> lk(m_);
         if (stop_ || (pending_.empty() && (!inRun_ || abort_)))
@@ -69,6 +72,7 @@ void CwKeyer::space(int wpm) {
         PendingChar gap;
         gap.kind = PendingChar::Kind::Whole;
         gap.wpm  = wpm;
+        gap.owner = owner;
         pending_.push_back(std::move(gap));
     }
     cv_.notify_all();
@@ -124,6 +128,28 @@ void CwKeyer::abort() {
     cv_.notify_all();
 }
 
+void CwKeyer::dropFrom(const void* owner) {
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        const auto theirs = std::remove_if(pending_.begin(), pending_.end(),
+            [owner](const PendingChar& pc) { return pc.owner == owner; });
+        if (theirs != pending_.end()) {
+            pending_.erase(theirs, pending_.end());
+            if (std::none_of(pending_.begin(), pending_.end(),
+                             [](const PendingChar& pc) { return pc.callsign; })) {
+                callSent_.clear();
+                callWindowDone_ = true;
+            }
+            emitTextLocked();
+        }
+        if (inRun_ && airOwner_ == owner) {
+            queue_.clear();
+            cut_ = true;                    // the element that is going is out of the list
+        }
+    }
+    cv_.notify_all();
+}
+
 void CwKeyer::run() {
     std::unique_lock<std::mutex> lk(m_);
     for (;;) {
@@ -149,6 +175,8 @@ void CwKeyer::run() {
         int  lastWpm   = 20;                // WPM of the last committed char (bridge length)
 
         inRun_ = true;
+        airOwner_ = nullptr;
+        cut_   = false;
         cv_.wait(lk, [this] { return !held_ || abort_ || stop_; });
 
         lk.unlock();
@@ -179,6 +207,11 @@ void CwKeyer::run() {
                 lk.lock();
                 if (abort_ || stop_)
                     break;
+                if (std::exchange(cut_, false)) {   // what is behind it is spaced from here
+                    deadline  = clock::now();
+                    gapPlayed = false;
+                    rested    = false;
+                }
 
                 if (!pending_.empty()) {
                     // Commit one staged character → elements.  This is
@@ -186,6 +219,7 @@ void CwKeyer::run() {
                     // on-the-air (CWX kbufnew → element fifo).
                     PendingChar pc = pending_.front();
                     pending_.pop_front();
+                    airOwner_ = pc.owner;
                     if (pc.kind == PendingChar::Kind::Join) {
                         if (keyed) {
                             wordGap  = true;
@@ -326,7 +360,7 @@ void CwKeyer::run() {
 
             deadline += std::chrono::microseconds(e.durationUs);
             // Interruptible hold until this element's deadline.
-            cv_.wait_until(lk, deadline, [this] { return abort_ || stop_; });
+            cv_.wait_until(lk, deadline, [this] { return abort_ || stop_ || cut_; });
         }
 
         const bool aborted = abort_ || stop_;
@@ -435,7 +469,8 @@ CwKeyer::parseAtoms(const std::string& text, bool callsign,
 }
 
 void CwKeyer::queueMessage(const std::string& prefix, const std::string& call,
-                           const std::string& suffix, int wpm, int weightPct) {
+                           const std::string& suffix, int wpm, int weightPct,
+                           const void* owner) {
     auto pre  = parseAtoms(prefix, false, wpm, weightPct);
     auto mid  = parseAtoms(call,   true,  wpm, weightPct);
     auto post = parseAtoms(suffix, false, wpm, weightPct);
@@ -444,11 +479,14 @@ void CwKeyer::queueMessage(const std::string& prefix, const std::string& call,
         if (stop_)
             return;
         for (auto* part : {&pre, &mid, &post})
-            for (auto& pc : *part)
+            for (auto& pc : *part) {
                 pc.queued = true;
+                pc.owner  = owner;
+            }
         if (!pre.empty() || !mid.empty() || !post.empty()) {
             PendingChar join;
             join.kind = PendingChar::Kind::Join;
+            join.owner = owner;
             pending_.push_back(std::move(join));
         }
         for (auto& pc : pending_)
@@ -486,6 +524,8 @@ bool CwKeyer::correctCall(const std::string& call, int wpm, int weightPct) {
         }
         if (!found)
             return false;
+        for (auto& pc : neu)
+            pc.owner = pending_[idx].owner;     // still that message
         const std::string sent = up(callSent_);
         const std::string w = up(want);
         if (!sent.empty()) {

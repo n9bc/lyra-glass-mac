@@ -2020,7 +2020,14 @@ if(APPLE)
             filter-later filter-one-frequency filter-saved filter-p2 filter-told filter-leave-cw
             filter-settle filter-settle-band filter-mox-gap
             filter-mox-gap-split filter-mox-time filter-back filter-cancel filter-recall stuck-filter
-            gap-messages gap-speeds gap-ten gap-queue gap-stop gap-hold gap-typed gap-tci send-result)
+            gap-messages gap-speeds gap-ten gap-queue gap-stop gap-hold gap-typed gap-tci send-result
+            tci-gone zero-any-mode cap-any-mode key-line-watch stuck-key-line-watch
+            dash-line-watch foot-no-watch
+            cw-watts-typed cw-watts-macro cw-watts-tci cw-watts-key cw-watts-usb-key
+            cw-watts-paddle cw-watts-dits cw-watts-mox-paddle cw-watts-cap
+            swr-off-watts swr-off-tune swr-off-limit swr-off-cw-watts swr-off-cw-limit
+            band-drive-mox band-drive-tune band-drive-key band-drive-paddle band-drive-text
+            quick-release)
         string(REPLACE "-" "_" _name "${_case}")
         add_test(NAME cw_protection_${_name} COMMAND test_cw_protection ${_case})
         set_tests_properties(cw_protection_${_name} PROPERTIES TIMEOUT 120)

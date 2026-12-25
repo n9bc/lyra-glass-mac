@@ -73,12 +73,17 @@ public:
     // is queued or typed so far (continuous send, like a logger queuing).
     // True: it was taken, not that it will be sent in full, since a stop can
     // still end it. False: nothing in it can be keyed. Thread-safe.
+    // `owner` is whose text it is, for dropFrom(); null is the operator's.
     bool send(const std::string& text, int wpm, int weightPct = 50,
-              Gap before = Gap::Word);
+              Gap before = Gap::Word, const void* owner = nullptr);
 
     // A space sent by itself: a word gap behind what is going out, and
     // nothing at all from idle. Thread-safe.
-    void space(int wpm);
+    void space(int wpm, const void* owner = nullptr);
+
+    // Ends what `owner` sent, also in the middle of a letter. The text of
+    // anyone else goes on. Thread-safe.
+    void dropFrom(const void* owner);
 
     // ── Type-ahead (CWX kbufnew/kbufold model, faithful to Thetis
     // cwx.cs) ──────────────────────────────────────────────────────
@@ -110,7 +115,8 @@ public:
     // A 1-arg correction replaces only the not-yet-keyed callsign.
     // Returns false when that callsign is already on the air.
     void queueMessage(const std::string& prefix, const std::string& call,
-                      const std::string& suffix, int wpm, int weightPct = 50);
+                      const std::string& suffix, int wpm, int weightPct = 50,
+                      const void* owner = nullptr);
     bool correctCall(const std::string& call, int wpm, int weightPct = 50);
 
     // While held, what is sent waits and starts in full afterwards.  What is going out
@@ -145,6 +151,7 @@ private:
         Gap  before = Gap::Word;             // Whole
         bool queued = false;                 // Letter: of queueMessage, not typed
         std::vector<CwElement> elems;        // Whole
+        const void* owner = nullptr;         // whose text; only compared, never followed
     };
     std::vector<PendingChar> parseAtoms(const std::string& text, bool callsign,
                                         int wpm, int weight) const;
@@ -162,6 +169,8 @@ private:
     std::vector<CwElement>  queue_;         // the item on the air (guarded by m_)
     std::deque<PendingChar> pending_;       // all behind it, in order: the editable
                                             // type-ahead tail and whole messages (guarded by m_)
+    const void*             airOwner_ = nullptr;  // whose text queue_ is
+    bool                    cut_   = false;    // queue_ was dropped, and only that
     bool                    inRun_ = false;    // elements are going out, or held between messages
     std::string             committedText_; // chars keyed this run, for display (guarded by m_)
     std::string             callSent_;       // callsign letters already committed

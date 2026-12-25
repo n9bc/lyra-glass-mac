@@ -982,6 +982,14 @@ public:
         return keyIntent_.load(std::memory_order_acquire) ||
                mox_.load(std::memory_order_acquire);
     }
+    // On the air, or on the way there or back: by MOX, or by the radio itself (typed CW,
+    // the KEY jack).  sending() goes on through the gaps between CW letters and words.
+    bool    transmitting() const { return transmitting_(); }
+    bool    sending() const { return transmitting_() || cwWatch_ == CwWatch::Over; }
+    // The wire has MOX, or the radio keys itself: not the delays before and after.
+    bool    carrierPossible() const { return mox_.load(std::memory_order_relaxed) || radioKeys_(); }
+    // MOX is asked for and was allowed.  Only from the thread that owns this object.
+    bool    moxRequested() const { return requestedMox_; }
     // #105 — CW message-level keyed state for UI consumers (the meter
     // flip).  QSK CW keys the PA at the gateware and deliberately leaves
     // the wire MOX bit (moxActive_) low, so the UI needs a separate signal
@@ -1808,7 +1816,10 @@ public slots:
     // TCI's cw_macros.  Some programs send typed letters one at a time, so a
     // single character follows with a letter gap; a space makes it a word gap,
     // also one that comes by itself.
-    bool sendCwMacro(const QString& text);
+    // `owner` is only a mark, for dropCwFrom(): the client the text comes from.
+    bool sendCwMacro(const QString& text, const void* owner = nullptr);
+    // Ends what that client has sent and not what anyone else has.
+    void dropCwFrom(const void* owner);
     Q_INVOKABLE void abortCw();
     // Terminal switch. Off (the default) leaves macros, the paddle, and
     // the on-screen window alone. On keeps cwx_ptt up after a message
@@ -1817,7 +1828,7 @@ public slots:
     Q_INVOKABLE void setCwTerminal(bool on);
     bool cwTerminal() const { return cwTerminal_.load(std::memory_order_relaxed); }
     Q_INVOKABLE void cwQueueMessage(const QString& prefix, const QString& call,
-                                    const QString& suffix);
+                                    const QString& suffix, const void* owner = nullptr);
     Q_INVOKABLE void cwCorrectCallsign(const QString& call);
 
     // #105 CW-3b — CWX "send as you type" (type-ahead).  cwTypeAhead
@@ -2218,7 +2229,9 @@ private:
     bool cwLineDown_() const;          // PTT line or key tip, once trusted
     void startCwWatch_();
     void watchCwKeying_();             // cwWatchTimer_ tick
-    bool cwSwrDue_() const;            // CW's SWR check has something to measure
+    bool cwSwrDue_() const;            // CW's SWR and watts checks have something to measure
+    double cwSwrLimitNow_() const;     // what they measure against; infinite when it is off
+    double cwWattsLimitNow_() const;   // in the raw watts of noteCwPair_
     void restartCwSwr_(bool blank = true);   // a new dwell, or off if not due
     void beginCwOver_();
     void endCwOver_();
@@ -2246,23 +2259,32 @@ private:
     enum PaHold : unsigned { kPaHoldCwStopped = 1u, kPaHoldKeyBlocked = 2u, kPaHoldCwFilter = 4u,
                            kPaHoldFilterMoves = 8u };
     void setPaHold_(PaHold why, bool on);
-    // But in CW at 0% drive MOX doesn't get it either: that is Tune, which makes no
-    // power in CW, or a MOX that is ending.
+    // But at 0% drive MOX doesn't get it either.  In CW that is Tune, which makes no
+    // power there, or a MOX that is ending; outside CW it is voice without power, and a
+    // key that closes under it would have some.  Tune there has a drive of its own.
     bool paHoldDue_() const {
         return paHolds_ != 0 && !onProtocol2_()
-            && (!mox_.load(std::memory_order_relaxed) || cwDriveZero_());
+            && (!mox_.load(std::memory_order_relaxed)
+                || (driveZero_() && (cwModeSet_() || !tuneEnabled_.load(std::memory_order_relaxed))));
+    }
+    bool cwModeSet_() const {
+        const int m = txMode_.load(std::memory_order_relaxed);
+        return m == 3 || m == 4;
     }
     // The HL2 keys CW itself, past the digital gain: only the power byte counts, and
-    // its lowest step is not off.  So 0% drive there means that nothing may key CW.
+    // its lowest step is not off.  So 0% drive means that nothing may key CW, and the
+    // KEY jack does that in every mode.
     // 0% as the operator sees it, and the operator's own setting, not a fold's.
     static bool showsAsZero_(int raw) { return std::lround(raw * 100.0 / 255.0) <= 0; }
-    bool cwDriveZero_() const {
-        const int m = txMode_.load(std::memory_order_relaxed);
-        return (m == 3 || m == 4) && !onProtocol2_()
+    bool driveZero_() const {
+        return !onProtocol2_()
             && showsAsZero_(swrFolded_ ? swrFoldPreDrive_
                                        : txDriveLevel_.load(std::memory_order_relaxed));
     }
+    bool cwDriveZero_() const { return cwModeSet_() && driveZero_(); }
     void syncCwDrive_();               // after anything cwDriveZero_() looks at changed
+    // After the wire's MOX came or went: with a watts cap the byte is another one.
+    void syncDriveByte_() { applyTxPower_(txDriveLevel_.load(std::memory_order_relaxed)); }
     void syncPaHold_();                // after host MOX came or went; cwStopText() too
 
     // While nothing may key (TX off, TX Inhibit or another lock of the key-down
@@ -2284,6 +2306,7 @@ private:
     void syncXvtrTx_();                // after VFO A or what is sent moved, before it is sent
     void syncKeyBlock_();              // after anything the gate looks at changed
     void tellRefused_();               // keyRefusedText(), from what was refused
+    void disarmTestSignals_();         // Tune, 2-Tone and noise
     void stopForLock_();               // unkey now, and drop what waits to key
     // CW, which leaves the filter pins on VFO A's receive row, would go out through the
     // wrong low-pass filter.  MOX moves them itself, on Protocol 2 for CW as well.
@@ -3174,6 +3197,7 @@ private:
     int     swrOverTicks_ = 0;         // consecutive over-limit ticks (dwell)
     int     wattsOverTicks_ = 0;       // Stage 3b-2 — over-watts-cap dwell
     // The CW watch (watchCwKeying_).
+    static constexpr double kWattsCapMargin = 1.30;  // over the cap by this: too much
     static constexpr double kCwKeyDetectW   = 0.5;   // W — clearly keyed RF
     static constexpr int    kCwWatchMs      = 5;     // acts this soon; misses nothing if late
     static constexpr int    kCwQuietMs      = 2000;  // over a word gap at 5 wpm
@@ -3209,15 +3233,25 @@ private:
     // new order drops what was counted, and an answer to an old one is no answer.
     std::atomic<quint32> cwSwrOrder_{0};
     std::atomic<quint32> cwSwrBlanks_{0};   // moved on: blank first
+    // The watts cap goes the same way, with an answer of its own.
     std::atomic<double>  cwSwrLimit_{kSwrProtectDefaultLimit};
+    std::atomic<double>  cwWattsLimit_{0.0};
     std::atomic<double>  cwSwrHitSwr_{0.0};   // EP6 thread writes, before the next
     std::atomic<quint32> cwSwrHit_{0};        // EP6 thread writes
+    std::atomic<double>  cwWattsHitW_{0.0};   // and these two
+    std::atomic<quint32> cwWattsHit_{0};
     // The PTT line reads high at rest on some units: it counts only once it has
     // been low for a while since connecting.  The EP6 thread says so.
     std::atomic<bool>    cwLineTrusted_{false};
     std::atomic<bool>    ep6KeyUp_{false};    // line and tip low for kCwKeyUpMs
     std::atomic<bool>    ep6LineKnown_{false};   // long enough to know what it does
     std::atomic<bool>    ep6JackKeys_{false};    // the key tip is keying, any line
+    struct CwDwell {
+        int     verdict  = 0;          // 1 bad, -1 good, 0 in a gap
+        qint64  verdictNs = 0;         // how long it has held in this element
+        qint64  badNs    = 0;          // key-down time that was bad (dwell)
+        bool    over(int now, qint64 ns, qint64 dwellNs);   // true: a full dwell
+    };
     struct {                           // EP6 thread only, but for resetEp6Cw_
         qint64  heardNs  = 0;          // since connecting, up to kKeyLineKnownNs
         qint64  lowNs    = 0;          // line and key tip both low, unbroken
@@ -3228,9 +3262,7 @@ private:
         quint32 order    = 0;          // the order these are for
         quint32 blanks   = 0;
         qint64  blankNs  = 0;          // still to go
-        int     verdict  = 0;          // 1 bad, -1 good, 0 in a gap
-        qint64  verdictNs = 0;         // how long it has held in this element
-        qint64  badNs    = 0;          // key-down time with bad SWR (dwell)
+        CwDwell swr, watts;
     } ep6Cw_;
     bool    cwTrustSeen_    = false;   // the watch knows about the trust
     bool    cwTypingTold_   = false;   // refused typing is logged once a stop
@@ -3350,7 +3382,8 @@ private:
     // moxActiveChanged and cwKeyingActiveChanged in the ctor.
     void   updateTxDisplayActive();
     void   ensureCwKeyer();
-    bool   sendCw_(const QString& text, lyra::engine::txrules::Source gate, bool letterGap);
+    bool   sendCw_(const QString& text, lyra::engine::txrules::Source gate, bool letterGap,
+                   const void* owner = nullptr);
     std::unique_ptr<lyra::tx::CwKeyer> cwKeyer_;
     std::atomic<bool> cwTerminal_{false};
     // Stops the CW keyer and drops a held CW key at once (a lock or

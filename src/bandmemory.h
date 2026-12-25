@@ -19,6 +19,9 @@
 
 #include <QObject>
 #include <QString>
+#include <QTimer>
+
+#include <optional>
 
 namespace lyra::ipc { class HL2Stream; }
 
@@ -71,6 +74,8 @@ private:
     void saveRx2Mode();            // live-save SUB mode on the current RX2 band
     void saveRx2Scale();           // live-save SUB dB range on the current RX2 band
     void applyBand(const QString &band);
+    void applyDueDrive();          // dueDrive_ and dueTune_, once nothing is on the air
+    void applyDueDriveNow();
     void applyRx2Scale(const QString &band);
     static QString defaultModeFor(const QString &band);   // band-table default mode
     int  stackIndex(const QString &band, bool rx2) const;
@@ -86,6 +91,11 @@ private:
     int                   stackGeneration_ = 0;
     bool                  applying_ = false; // guard: don't re-save during restore
     bool                  applyingRx2_ = false;
+    // The band's saved drive, and Tune's, until they may be applied.  A band change in
+    // the middle of a transmission must not change its power.  What the operator sets
+    // meanwhile counts instead.
+    std::optional<int>    dueDrive_, dueTune_;
+    QTimer                dueTimer_;
 };
 
 } // namespace lyra::ui

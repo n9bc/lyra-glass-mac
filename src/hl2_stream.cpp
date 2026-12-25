@@ -1747,6 +1747,7 @@ void HL2Stream::close() {
     // here (bypassing the FSM's TR-delay chain) because the workers
     // are about to die — there's no time for a graceful keyup.
     mox_.store(false, std::memory_order_release);
+    syncDriveByte_();
     // The wire gate with it, before moxActiveChanged(false) below gives TX
     // audio back to the mic: the EP2 writer runs on until io_keep_running = 0.
     lyra::wire::XmitBit = 0;
@@ -2988,6 +2989,7 @@ void HL2Stream::setMox(bool on) {
         // raw MOX bit so diag/test tools that bypass the FSM still gate
         // the writer correctly.
         lyra::wire::XmitBit = on ? 1 : 0;
+        syncDriveByte_();
         // Raw setter bypasses the FSM's TR-delay chain — if anything
         // ever calls this in production, the operator needs to know.
         // Diag/test tools use it deliberately; nothing else should.
@@ -3314,7 +3316,10 @@ void HL2Stream::applyTxPower_(int requestedRaw) {
     // the same total digital scaling SSB gets across the byte + fine stages),
     // so the coarse byte alone honours the cap.  Coarse-DAC quantisation errs
     // the folded byte LOW, so CW stays at/under the cap.  Uncapped CW is
-    // untouched (no surprise power change when the cap is off).  NOTE: TUN
+    // untouched (no surprise power change when the cap is off).  The KEY jack
+    // makes that carrier in every mode, so without MOX the byte is CW's in the
+    // others too; MOX brings the byte for the digital path (syncDriveByte_).
+    // NOTE: TUN
     // uses the postgen tone through y2_i (fixed gain ACTIVE, not the keyed
     // carrier), so capped TUN in CW mode sits a touch under the cap — safe;
     // refine with a CW-keyed servo learn (option B) if the operator wants it.
@@ -3323,8 +3328,7 @@ void HL2Stream::applyTxPower_(int requestedRaw) {
     // bypasses IQ fixed-gain. P2 streams host I/Q at unity (see below);
     // copying the fold would under-drive Brick/ANAN.
     const bool cwFold = !p2Path && capActive_()
-        && (txMode_.load(std::memory_order_relaxed) == 3      // WDSP CWL
-         || txMode_.load(std::memory_order_relaxed) == 4);    // WDSP CWU
+        && (cwModeSet_() || !mox_.load(std::memory_order_relaxed));
     // rv*rv folds the fine gain into the coarse byte; kCwCapHeadroom is a
     // conservative amplitude margin covering the coarse-DAC quantisation +
     // PA-curve residual so the folded byte lands UNDER the cap on any band.
@@ -4645,9 +4649,10 @@ void HL2Stream::onHwPttPoll() {
             setCwKeyingActive(false);
         }
         // The CW watch runs all the time in CW.  The KEY jack keys the radio in
-        // the other modes too, and there RF without MOX is what shows it.
+        // the other modes too, and there the key line without MOX shows it, or
+        // its RF where the line can't.
         if (cwMode || cwWatch_ != CwWatch::Idle
-            || (!hostKeyed_() && fwdPowerW() >= kCwKeyDetectW))
+            || (!hostKeyed_() && (tip || cwLineDown_() || fwdPowerW() >= kCwKeyDetectW)))
             startCwWatch_();
     }
     // #105 CW (Thetis QSK / firmware keyer) — the HL2's internal CW keyer
@@ -5170,12 +5175,15 @@ void HL2Stream::syncKeyBlock_() {
     using namespace lyra::engine::txrules;
     const bool wasFilter = std::exchange(cwFilterHeld_, cwFilterDiffers_());
     if (cwFilterHeld_ && !wasFilter && keyBlock_ == KeyBlock::None) keyWasHeld_ = false;
-    // Every lock, but not a key that is only still down.
-    if (keyDownGate(Source::Console, locks_()) != Refusal::None) {
+    // Every lock, but not a key that is only still down.  And 0% drive, which outside CW
+    // locks the KEY jack only.
+    if (keyDownGate(Source::Console, locks_()) != Refusal::None || driveZero_()) {
         if (keyBlock_ != KeyBlock::Locked) keyWasHeld_ = false;
         keyBlock_ = KeyBlock::Locked;
     } else if (keyBlock_ != KeyBlock::None || (wasFilter && !cwFilterHeld_)) {
-        const KeyLine line = keyLine_();
+        // A line that keys MOX just now is a foot switch, unless the key tip says otherwise.
+        const bool foot = requestedMox_ && lineKeysMox_() && !ep6JackKeys_.load(std::memory_order_relaxed);
+        const KeyLine line = foot ? KeyLine::Up : keyLine_();
         const bool first = std::exchange(keyBlock_, KeyBlock::Release) != KeyBlock::Release;
         if (line == KeyLine::Up) keyBlock_ = KeyBlock::None;
         else if (first && line == KeyLine::Down) {
@@ -5212,14 +5220,16 @@ void HL2Stream::tellRefused_() {
     emit keyRefusedTextChanged(keyRefusedText_);
 }
 
+void HL2Stream::disarmTestSignals_() {
+    if (twoToneEnabled_.load(std::memory_order_relaxed)) setTwoToneEnabled(false);
+    if (tuneEnabled_.load(std::memory_order_relaxed)) setTuneEnabled(false);
+    if (noiseEnabled_.load(std::memory_order_relaxed)) setNoiseEnabled(false);
+}
+
 void HL2Stream::stopForLock_() {
     if (requestedMox_ || mox_.load(std::memory_order_relaxed)) requestMox(false);
-    // Not on the air yet: no MOX-off comes to disarm these, and the next MOX would
-    // key them.
-    if (!mox_.load(std::memory_order_relaxed)) {
-        if (twoToneEnabled_.load(std::memory_order_relaxed)) setTwoToneEnabled(false);
-        if (tuneEnabled_.load(std::memory_order_relaxed)) setTuneEnabled(false);
-    }
+    // Not on the air: no MOX-off comes to disarm these, and the next MOX would key them.
+    if (!mox_.load(std::memory_order_relaxed)) disarmTestSignals_();
     // The CW keyer and a serial CW key drive cwx around MOX: drop them too, and first
     // shut the door, or an element that is on its way could still come after it.
     cwMayKey_.store(false, std::memory_order_relaxed);
@@ -5290,7 +5300,10 @@ void HL2Stream::requestMox(bool on, PttSource source,
     const bool forTune = tuneEnabled_.load(std::memory_order_relaxed)
         && gate != lyra::engine::txrules::Source::FootSwitch;
     if (on && !keyDownAllowed(gate, /*cw=*/false, forTune)) return;
-    requestedMox_ = on;
+    const bool wasRequested = std::exchange(requestedMox_, on);
+    // Let go before the wire has MOX: no MOX-off comes to disarm these, and the next
+    // MOX would send them.
+    if (!on && wasRequested && !mox_.load(std::memory_order_relaxed)) disarmTestSignals_();
     afterKeyup_ = nullptr;   // a later key or unkey replaces a waiting one
     // Task #33 — Thetis-faithful PTT-source tracking (working
     // reference at TCIServer.cs:3537 routes TCI MOX through a
@@ -5424,6 +5437,7 @@ void HL2Stream::fsmKeydownPostMox() {
     // mic→TXA→OutBound(1) modulator I/Q reach the wire.  Set alongside
     // mox_ so the §15.25 keydown ordering already in place governs it.
     lyra::wire::XmitBit = 1;
+    syncDriveByte_();                  // before any I/Q, which waits for rf_delay
     refreshPsWire();
 
     // §15.25 keydown ordering CORRECTED 2026-06-09 per Thetis
@@ -5589,6 +5603,7 @@ void HL2Stream::fsmKeyupTxOff() {
     //     the HL2 gateware sees as PTT-out drop + T/R relay release.
     setInjectTxIq(false);
     mox_.store(false, std::memory_order_release);
+    syncDriveByte_();
     // §5 control-plane mapping (TX): drop the wire MOX gate alongside
     // mox_ — the writer resumes `!XmitBit ⇒ memset(outIQbufp)` so TX I/Q
     // goes silent.  Fires AFTER the keyup TXA-stop blocking flush +
@@ -6155,21 +6170,19 @@ void HL2Stream::setAttOnTxDb(int db) {
         setTxStepAttnDb(clamped);
 }
 
-// #169 — SWR-protection operator surface.  Persist + emit; the enable
-// setter also arms / stands down the live evaluator if keyed right now.
+// #169 — SWR-protection operator surface.  Persist + emit; switched on while
+// keyed, the evaluator starts a fresh window.  Switched off it runs on: the
+// watts cap and Tune's cap servo are in it too, and it looks at the switch
+// itself before it judges SWR.
 void HL2Stream::setSwrProtectEnabled(bool on) {
     if (on == swrProtectEnabled_) return;
     swrProtectEnabled_ = on;
     QSettings().setValue(QStringLiteral("tx/swrProtectEnabled"), on);
     emit swrProtectEnabledChanged(on);
-    if (mox_.load(std::memory_order_relaxed)) {
-        if (on) {                       // armed mid-TX: start a fresh window
-            swrTicks_ = 0;
-            swrOverTicks_ = 0;
-            if (swrEvalTimer_) swrEvalTimer_->start(kSwrEvalIntervalMs);
-        } else if (swrEvalTimer_) {     // disabled mid-TX: stand down
-            swrEvalTimer_->stop();
-        }
+    if (on && mox_.load(std::memory_order_relaxed)) {
+        swrTicks_ = 0;
+        swrOverTicks_ = 0;
+        if (swrEvalTimer_) swrEvalTimer_->start(kSwrEvalIntervalMs);
     }
     safetyLog(QStringLiteral("TX SWR protect -> %1")
               .arg(on ? QStringLiteral("ON (%1:1)")
@@ -6544,16 +6557,17 @@ bool HL2Stream::sendCw(const QString& text, lyra::engine::txrules::Source gate) 
     return sendCw_(text, gate, false);
 }
 
-bool HL2Stream::sendCwMacro(const QString& text) {
+bool HL2Stream::sendCwMacro(const QString& text, const void* owner) {
     const QString typed = text.trimmed();
     if (typed.isEmpty()) {                  // it keys nothing, so there is nothing to refuse
-        if (cwKeyer_) cwKeyer_->space(cwKeyerSpeedWpm_);
+        if (cwKeyer_) cwKeyer_->space(cwKeyerSpeedWpm_, owner);
         return false;
     }
-    return sendCw_(text, lyra::engine::txrules::Source::CwKeyer, typed.size() == 1);
+    return sendCw_(text, lyra::engine::txrules::Source::CwKeyer, typed.size() == 1, owner);
 }
 
-bool HL2Stream::sendCw_(const QString& text, lyra::engine::txrules::Source gate, bool letterGap) {
+bool HL2Stream::sendCw_(const QString& text, lyra::engine::txrules::Source gate, bool letterGap,
+                        const void* owner) {
     const int tm = txMode_.load(std::memory_order_relaxed);
     if (!(tm == 3 || tm == 4)) return false;   // CW mode only (cw_enable gate)
     if (text.isEmpty()) return false;
@@ -6563,7 +6577,11 @@ bool HL2Stream::sendCw_(const QString& text, lyra::engine::txrules::Source gate,
     ensureCwKeyer();
     using Gap = lyra::tx::CwKeyer::Gap;
     return cwKeyer_->send(text.toStdString(), cwKeyerSpeedWpm_, cwKeyerWeight_,
-                          letterGap ? Gap::Letter : Gap::Word);
+                          letterGap ? Gap::Letter : Gap::Word, owner);
+}
+
+void HL2Stream::dropCwFrom(const void* owner) {
+    if (cwKeyer_) cwKeyer_->dropFrom(owner);
 }
 
 void HL2Stream::abortCw() {
@@ -6624,6 +6642,30 @@ void HL2Stream::noteEp6Header_(const lyra::wire::Ep6Telemetry& t) {
     ep6Headers_.fetch_add(1, std::memory_order_release);   // last: the watch reads it first
 }
 
+// Forward and reverse are read at different moments, so at each edge of an
+// element they can be wrong together, either way.  So a verdict counts only
+// from when it has held for kCwVerdictNs in the same element.
+bool HL2Stream::CwDwell::over(int now, qint64 ns, qint64 dwellNs) {
+    if (now == 0) {                              // a gap: neither good nor bad
+        verdict = 0;
+        return false;
+    }
+    if (now != verdict) {
+        verdict = now;
+        verdictNs = 0;
+        return false;
+    }
+    verdictNs += ns;
+    const qint64 counts = std::min(ns, verdictNs - kCwVerdictNs);
+    if (counts <= 0) return false;
+    if (now < 0) {
+        badNs = 0;
+        return false;
+    }
+    badNs += counts;
+    return badNs >= dwellNs;
+}
+
 // evalSwrProtect's rules, over many short elements: its dwell needs one unbroken
 // 200 ms, which no dit has.  Under MOX both run, and an act by either starts both
 // dwells again.
@@ -6632,8 +6674,8 @@ void HL2Stream::noteCwPair_(double fwdW, double revW, qint64 ns) {
     const quint32 order = cwSwrOrder_.load(std::memory_order_acquire);
     if (order != m.order) {
         m.order = order;
-        m.badNs = 0;
-        m.verdict = 0;
+        m.swr = {};
+        m.watts = {};
         const quint32 blanks = cwSwrBlanks_.load(std::memory_order_relaxed);
         if (blanks != m.blanks) m.blankNs = swrBlankMs_ * qint64(1'000'000);
         m.blanks = blanks;
@@ -6643,32 +6685,20 @@ void HL2Stream::noteCwPair_(double fwdW, double revW, qint64 ns) {
         m.blankNs -= ns;
         return;
     }
-    if (!(fwdW >= swrFwdFloorW_)) {              // a gap: neither good nor bad
-        m.verdict = 0;
-        return;
-    }
-    const double swr = (revW >= swrRevFloorW_) ? swrFromWatts(fwdW, revW) : 1.0;
-    const int verdict = (swr >= cwSwrLimit_.load(std::memory_order_relaxed)) ? 1 : -1;
-    if (verdict != m.verdict) {
-        m.verdict = verdict;
-        m.verdictNs = 0;
-        return;
-    }
-    // Forward and reverse are read at different moments, so at each edge of an
-    // element they can be wrong together, either way.  So a verdict counts only
-    // from when it has held for kCwVerdictNs in the same element.
-    m.verdictNs += ns;
-    const qint64 counts = std::min(ns, m.verdictNs - kCwVerdictNs);
-    if (counts <= 0) return;
-    if (verdict < 0) {
-        m.badNs = 0;
-        return;
-    }
-    m.badNs += counts;
-    if (m.badNs < swrDwellMs_ * qint64(1'000'000)
-        || cwSwrHit_.load(std::memory_order_relaxed) == order) return;
-    cwSwrHitSwr_.store(swr, std::memory_order_relaxed);
-    cwSwrHit_.store(order, std::memory_order_release);   // stays until a new order
+    const bool keyed = fwdW >= swrFwdFloorW_;
+    const qint64 dwellNs = swrDwellMs_ * qint64(1'000'000);
+    const auto answer = [order](std::atomic<double>& what, std::atomic<quint32>& hit, double value) {
+        if (hit.load(std::memory_order_relaxed) == order) return;
+        what.store(value, std::memory_order_relaxed);
+        hit.store(order, std::memory_order_release);     // stays until a new order
+    };
+    const double swr = (keyed && revW >= swrRevFloorW_) ? swrFromWatts(fwdW, revW) : 1.0;
+    if (m.swr.over(!keyed ? 0 : swr >= cwSwrLimit_.load(std::memory_order_relaxed) ? 1 : -1, ns, dwellNs))
+        answer(cwSwrHitSwr_, cwSwrHit_, swr);
+    // A trim over 1 can put the limit under that floor.
+    const bool tooMuch = fwdW > cwWattsLimit_.load(std::memory_order_relaxed);
+    if (m.watts.over(tooMuch ? 1 : keyed ? -1 : 0, ns, dwellNs))
+        answer(cwWattsHitW_, cwWattsHit_, fwdW);
 }
 
 void HL2Stream::resetEp6Cw_() {
@@ -6731,8 +6761,9 @@ void HL2Stream::watchCwKeying_() {
     if (trusted && !cwTrustSeen_) cwQuietMs_ = 0;   // it may have been a key until then
     cwTrustSeen_ = trusted;
     // A key that is blocked isn't sending, or the time limit would run on it.
-    const bool line = trusted && lineHigh && keyBlock_ == KeyBlock::None && !cwFilterHeld_
-        && !filterMoving_;
+    // Where the line can't tell, the key tip still can.
+    const bool line = (trusted ? lineHigh : ep6JackKeys_.load(std::memory_order_relaxed))
+        && keyBlock_ == KeyBlock::None && !cwFilterHeld_ && !filterMoving_;
     const bool down = trusted && keyHigh;
     if (down) cwLineMs_ = now;
     const bool text = cwxKeyDown_.load(std::memory_order_relaxed);
@@ -6746,8 +6777,9 @@ void HL2Stream::watchCwKeying_() {
     switch (cwWatch_) {
     case CwWatch::Idle:
         if (hostKeyed_()) break;                 // armed by moxActiveChanged
-        // Outside CW the line can be a foot switch.
-        if (rf || text || busy || (cwMode && line)) beginCwOver_();
+        // Outside CW the line can be a foot switch.  Where that keys MOX it isn't seen
+        // here; otherwise nothing tells it from a key.
+        if (rf || text || busy || line) beginCwOver_();
         else if (!cwMode && measured) cwWatchTimer_.stop();
         break;
     case CwWatch::Over:
@@ -6755,7 +6787,7 @@ void HL2Stream::watchCwKeying_() {
         // The line stays high through the radio's CW hang, so alone it only says
         // that the key was down no longer ago than that.  Counted in full, a long
         // hang would make one over of calls with listening in between.
-        else if (cwMode && line) cwQuietMs_ = std::min(cwQuietMs_ + quietMs, cwHangDelayMs_);
+        else if (line) cwQuietMs_ = std::min(cwQuietMs_ + quietMs, cwHangDelayMs_);
         else if ((cwQuietMs_ += quietMs) >= kCwQuietMs) endCwOver_();
         break;
     case CwWatch::Stopped:
@@ -6770,6 +6802,12 @@ void HL2Stream::watchCwKeying_() {
     const bool due = cwSwrDue_();
     if (due != bool(order & 1u)) {
         restartCwSwr_();
+    } else if (due && (cwSwrLimitNow_() != cwSwrLimit_.load(std::memory_order_relaxed)
+                       || cwWattsLimitNow_() != cwWattsLimit_.load(std::memory_order_relaxed))) {
+        restartCwSwr_(false);
+    } else if (due && cwWattsHit_.load(std::memory_order_acquire) == order) {
+        foldWattsProtect(applyPwrTrim(cwWattsHitW_.load(std::memory_order_relaxed)),
+                         maxOutputW_.load(std::memory_order_relaxed));
     } else if (due && cwSwrHit_.load(std::memory_order_acquire) == order) {
         const double swr = cwSwrHitSwr_.load(std::memory_order_relaxed);
         if (swrProtectAction_ == 1) foldSwrProtect(swr);   // both give a new order
@@ -6779,7 +6817,8 @@ void HL2Stream::watchCwKeying_() {
 
 bool HL2Stream::cwSwrDue_() const {
     // Tune is one long carrier, and evalSwrProtect knows its opt-out.
-    if (!swrProtectEnabled_ || tuneEnabled_.load(std::memory_order_relaxed)) return false;
+    if (tuneEnabled_.load(std::memory_order_relaxed)) return false;
+    if (!swrProtectEnabled_ && !capActive_()) return false;
     // Under MOX in CW too: the key's elements are as short there, also after a
     // stop, since MOX gets the PA back.
     const int tm = txMode_.load(std::memory_order_relaxed);
@@ -6787,9 +6826,21 @@ bool HL2Stream::cwSwrDue_() const {
         || ((tm == 3 || tm == 4) && requestedMox_ && moxActive_);
 }
 
+double HL2Stream::cwSwrLimitNow_() const {
+    return swrProtectEnabled_ ? swrProtectLimit_ : std::numeric_limits<double>::infinity();
+}
+
+// As evalSwrProtect has it for MOX, but there the reading is calibrated.
+double HL2Stream::cwWattsLimitNow_() const {
+    const double trim = applyPwrTrim(1.0);
+    if (!capActive_() || !(trim > 0.0)) return std::numeric_limits<double>::infinity();
+    return std::max(maxOutputW_.load(std::memory_order_relaxed) * kWattsCapMargin, swrFwdFloorW_) / trim;
+}
+
 void HL2Stream::restartCwSwr_(bool blank) {
     if (blank) cwSwrBlanks_.fetch_add(1, std::memory_order_relaxed);
-    cwSwrLimit_.store(swrProtectLimit_, std::memory_order_relaxed);
+    cwSwrLimit_.store(cwSwrLimitNow_(), std::memory_order_relaxed);
+    cwWattsLimit_.store(cwWattsLimitNow_(), std::memory_order_relaxed);
     const quint32 next = (cwSwrOrder_.load(std::memory_order_relaxed) | 1u) + 1u;
     cwSwrOrder_.store(next | (cwSwrDue_() ? 1u : 0u), std::memory_order_release);
 }
@@ -6925,7 +6976,7 @@ void HL2Stream::setCwTerminal(bool on) {
 }
 
 void HL2Stream::cwQueueMessage(const QString& prefix, const QString& call,
-                               const QString& suffix) {
+                               const QString& suffix, const void* owner) {
     if (!keyDownAllowed(lyra::engine::txrules::Source::CwKeyer)) return;
     const int tm = txMode_.load(std::memory_order_relaxed);
     if (!(tm == 3 || tm == 4)) return;
@@ -6934,7 +6985,7 @@ void HL2Stream::cwQueueMessage(const QString& prefix, const QString& call,
     ensureCwKeyer();
     cwKeyer_->queueMessage(prefix.toStdString(), call.toStdString(),
                            suffix.toStdString(),
-                           cwKeyerSpeedWpm_, cwKeyerWeight_);
+                           cwKeyerSpeedWpm_, cwKeyerWeight_, owner);
 }
 
 void HL2Stream::cwCorrectCallsign(const QString& call) {
@@ -7496,7 +7547,6 @@ void HL2Stream::evalSwrProtect() {
     // (walk-from-below); folding here halved operator drive, lit PROT, and
     // on P2 a drive-refresh while keyed could latch a TX fault. Skip fold
     // while TUN is armed so the first pass on an un-learned band can learn.
-    constexpr double kWattsCapMargin = 1.30;
     const double capW = maxOutputW_.load(std::memory_order_relaxed);
     const bool tunLearn = tuneEnabled_.load(std::memory_order_relaxed);
     if (!tunLearn && capActive_() && fwdCal >= swrFwdFloorW_
@@ -7591,6 +7641,7 @@ void HL2Stream::foldWattsProtect(double fwdW, double capW) {
     // Cut (a fold that can't get under the cap isn't protecting the amp).  Reuses the
     // same PROT lamp; the reason text ("PWR x W") says it was the watts cap.
     wattsOverTicks_ = 0;
+    restartCwSwr_(false);                    // both checks: one fault, one step
     const int floorLevel =
         std::clamp((255 * foldMinDrivePct_) / 100, 1, 255);
     const int cur = driveInUseRaw();
