@@ -59,6 +59,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#ifdef __APPLE__
+#include <sys/resource.h>
+#endif
 
 // A TCI client without a socket: only a server makes one otherwise.
 #include "net/TcpSocket.h"
@@ -8035,6 +8038,9 @@ static void tuneText(Rig &r) {
 }
 
 int main(int argc, char **argv) {
+#ifdef __APPLE__
+    setpriority(PRIO_DARWIN_PROCESS, 0, 0);   // a background job's policy makes timers up to 100 ms late
+#endif
     setvbuf(stdout, nullptr, _IOLBF, 0);
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QTemporaryDir tmp;
