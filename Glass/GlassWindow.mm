@@ -34,6 +34,8 @@ NSWindow *lyra_show_observatory_window(LyraEngineFacade *facade)
     hub.title = @"Lyra Glass";
     hub.titleVisibility = NSWindowTitleHidden;
     hub.titlebarAppearsTransparent = YES;
+    // The cards are always dark. Their popovers take the window's look, so it must be dark on a light Mac too.
+    hub.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     hub.releasedWhenClosed = NO;
     hub.contentMinSize = NSMakeSize(170, 84);
     sHub = hub;

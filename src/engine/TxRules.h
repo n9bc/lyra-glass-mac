@@ -27,15 +27,16 @@ struct GateInput {
     bool xvtrRxOnly = false;      // the transverter slot for the TX frequency is RX-only
     bool elevenRxOnly = false;    // on 11 m, and this app only receives there
     bool bandReplay = false;      // RX1 plays an old band (recorder/BandReplay)
+    bool cwDriveZero = false;     // CW at 0% drive on an HL2, which still sends power there
     bool keyHeld = false;         // the PA is held off for a key at the radio that is still down
     bool mcpAllowed = false;      // Allow transmit, and no Stop since
 };
 
-enum class Refusal { None, TxInhibit, Converting, XvtrRxOnly, ElevenRxOnly, BandReplay, TxOff, KeyHeld, McpNotAllowed };
+enum class Refusal { None, TxInhibit, Converting, XvtrRxOnly, ElevenRxOnly, BandReplay, TxOff, CwDriveZero, KeyHeld, McpNotAllowed };
 
 // None when the source may key now.  Locks first (inhibit, convert, xvtr, 11 m,
-// band replay), then the TX switch, then a key that is held down at the radio, then
-// MCP's Allow transmit.
+// band replay), then the TX switch, then CW at 0% drive, then a key that is held down
+// at the radio, then MCP's Allow transmit.
 Refusal keyDownGate(Source source, const GateInput &in);
 
 // Whether a voice clip may still key, `loadMs` after the operator asked for it.

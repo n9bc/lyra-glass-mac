@@ -135,6 +135,19 @@ int main()
                                       "MCP transmit is not allowed"));
     // What the operator reads: .scratch/tx-safety/spec.md, "Messages".
     const auto says = [](Refusal r, const char *want) { return !std::strcmp(operatorText(r), want); };
+    {
+        GateInput in = clear();
+        in.cwDriveZero = in.keyHeld = true;
+        check("CW at 0% drive refuses every source, ahead of a held key",
+              allRefused(in, Refusal::CwDriveZero));
+        in.txEnabled = false;
+        check("TX off is reported ahead of 0% drive", allRefused(in, Refusal::TxOff));
+        in.txInhibit = true;
+        check("so is TX Inhibit", allRefused(in, Refusal::TxInhibit));
+        check("reason and operator text: 0% drive",
+              *reasonText(Refusal::CwDriveZero)
+                  && !std::strcmp(operatorText(Refusal::CwDriveZero), "Drive is at 0%. Raise it to send CW."));
+    }
     check("operator: TX off", says(Refusal::TxOff, "TX is off. Turn it on to transmit."));
     check("operator: inhibit",
           says(Refusal::TxInhibit, "TX Inhibit is on. Turn it off to transmit."));

@@ -239,7 +239,7 @@ private struct SplashArt: View {
 /// no console window yet.
 @MainActor
 @objc public final class FirstRunSetupSheet: NSObject {
-    private static var sheet: NSWindow?
+    private(set) static var sheet: NSWindow?
     private static weak var parent: NSWindow?
 
     /// Shows the notice. `status` returns WDSP's live planning line, or nil.
@@ -250,6 +250,8 @@ private struct SplashArt: View {
         let window = NSWindow(contentViewController: hosting)
         window.styleMask = parent == nil ? [.titled] : [.docModalWindow]
         window.title = "Lyra Mac Edition — one-time setup"
+        // Lyra Glass's `surface` is see-through, so in the light look a white window would show behind white text.
+        window.appearance = NSAppearance(named: .darkAqua)
         window.isReleasedWhenClosed = false
         window.setContentSize(hosting.view.fittingSize)
         sheet = window

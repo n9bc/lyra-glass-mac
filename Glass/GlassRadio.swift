@@ -1,6 +1,5 @@
-// Lyra Glass: working a repeater, the S-Meter card's other faces, transverter bands, the radio's supply, and the check
-// for a new version of the original Lyra. What they decide is in Observatory/Backend (Repeater, Transverters,
-// MeterCard) and Observatory/Console/UpdateCheck.swift, where it is tested.
+// Lyra Glass: working a repeater, the S-Meter card's other faces, transverter bands and the radio's supply.
+// What they decide is in Observatory/Backend (Repeater, Transverters, MeterCard), where it is tested.
 import AppKit
 import SwiftUI
 
@@ -308,30 +307,5 @@ struct SupplyLine: View {
     private func reading(_ title: String, _ value: String?) -> some View {
         HStack(spacing: 6) { Text(title).opacity(0.65); Text(value ?? "\u{2014}").monospacedDigit() }
             .accessibilityElement(children: .ignore).accessibilityLabel(title).accessibilityValue(value ?? "Not reported")
-    }
-}
-
-// MARK: Updates
-
-/// Lyra Glass > Check for Updates…: one question to GitHub, only when it is chosen, and the answer in words.
-@MainActor enum UpdatePrompt {
-    private static var asking = false
-
-    static func run() {
-        guard !asking else { return }
-        asking = true
-        Task {
-            defer { asking = false }
-            let session = URLSession(configuration: .ephemeral)
-            let result = await UpdateCheck.latest { try await session.data(for: $0) }
-            session.finishTasksAndInvalidate()
-            let answer = UpdateCheck.answer(result, builtOn: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
-            let alert = NSAlert()
-            alert.messageText = answer.title
-            alert.informativeText = answer.text
-            alert.addButton(withTitle: "OK")
-            alert.addButton(withTitle: "Open Release Page")
-            if alert.runModal() == .alertSecondButtonReturn { NSWorkspace.shared.open(answer.page) }
-        }
     }
 }

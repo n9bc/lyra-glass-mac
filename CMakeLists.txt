@@ -613,6 +613,7 @@ qt_add_executable(lyra
     src/engine/StartupSnapshot.cpp
     src/grid.h
     src/grid.cpp
+    src/wxmetar.h
     src/wxservice.h
     src/wxservice.cpp
     src/solarservice.h
@@ -1790,6 +1791,19 @@ target_compile_definitions(test_transverter_check PRIVATE LYRA_SOURCE_DIR="${CMA
 set_target_properties(test_transverter_check PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 add_test(NAME transverter_check COMMAND test_transverter_check)
 
+# Wind from a weather.gov station, converted by the unit each value names
+# (src/wxmetar.h).  Qt Core only, no network.
+#   cmake --build build --target test_wx_metar
+#   ctest --test-dir build -R '^wx_metar$'
+add_executable(test_wx_metar EXCLUDE_FROM_ALL
+    scratch/test_wx_metar.cpp
+    src/wxmetar.h
+)
+target_include_directories(test_wx_metar PRIVATE src)
+target_link_libraries(test_wx_metar PRIVATE Qt6::Core)
+set_target_properties(test_wx_metar PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+add_test(NAME wx_metar COMMAND test_wx_metar)
+
 # #89 Stage A — voice-keyer injector core unit test (ClipRecorderPlayer).
 # Qt-free / DSP-free by design; EXCLUDE_FROM_ALL so the normal `lyra` build is
 # untouched.  Build + run:  cmake --build build --target test_clip_player
@@ -1902,6 +1916,20 @@ if(APPLE)
     set_target_properties(test_s_meter PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
     add_test(NAME s_meter COMMAND test_s_meter)
 
+    # The receive spectrum shows a steady carrier clean and still shows key clicks:
+    # made-up IQ through the real engine and WDSP.  Built the same way.
+    #   ctest --test-dir build/glass -R '^rx_spectrum_window$'
+    add_executable(test_rx_spectrum_window EXCLUDE_FROM_ALL
+        scratch/test_rx_spectrum_window.cpp
+        "$<FILTER:$<TARGET_OBJECTS:lyra>,EXCLUDE,/src/main\\.cpp\\.o$>")
+    add_dependencies(test_rx_spectrum_window lyra)
+    target_include_directories(test_rx_spectrum_window PRIVATE src)
+    target_compile_options(test_rx_spectrum_window PRIVATE -fdeclspec)
+    target_compile_definitions(test_rx_spectrum_window PRIVATE ${_band_defs})
+    target_link_libraries(test_rx_spectrum_window PRIVATE ${_band_libs})
+    set_target_properties(test_rx_spectrum_window PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    add_test(NAME rx_spectrum_window COMMAND test_rx_spectrum_window)
+
     # A band's Full Output is saved only from a reading at full drive in use
     # (src/bridge/settings_page_pagain.cpp, HL2Stream::evalSwrProtect), on the
     # real stream with made-up watts.  Built the same way as test_band_replay.
@@ -1978,7 +2006,9 @@ if(APPLE)
             tx-off-reconnect tx-off-silent startup-inhibit other-locks
             tx-off-early p2-tx-off p2-refused host-keyed
             connect-frames end-tx-off end-inhibit end-trip end-limit
-            held-stopped stuck-held live-key foot-bounces lock-order typing-again)
+            held-stopped stuck-held live-key foot-bounces lock-order typing-again
+            zero-text zero-key zero-tune zero-fold zero-connect zero-p2
+            lna-receive lna-text lna-key lna-mox lna-tune)
         string(REPLACE "-" "_" _name "${_case}")
         add_test(NAME cw_protection_${_name} COMMAND test_cw_protection ${_case})
         set_tests_properties(cw_protection_${_name} PROPERTIES TIMEOUT 120)

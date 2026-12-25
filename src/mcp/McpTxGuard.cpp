@@ -250,6 +250,8 @@ QJsonObject TxGuard::refusal(TxKind kind, const QString &cwText) const
         }
         return refuse(QStringLiteral("wrong_mode"), QStringLiteral("%1 (the mode is %2)").arg(why, r.mode));
     }
+    if (kind == TxKind::Cw && r.cwDriveZero)
+        return refuse(QStringLiteral("drive_zero"), QStringLiteral("the drive is at 0%; raise it to send CW"));
     if (const QString &bp = bandProblemFor(kind, r); !bp.isEmpty())
         return refuse(QStringLiteral("out_of_band"),
                       QStringLiteral("the band plan objects at %1: %2").arg(mhz(r.txHz), bp));
@@ -461,6 +463,7 @@ void TxGuard::poll()
     if (r.txInhibit) return end(QStringLiteral("TX inhibit came on"), true);
     if (r.swrTripped) return end(QStringLiteral("the SWR protection tripped"), true);
     if (r.txLockout) return end(QStringLiteral("a TX lockout came on"), true);
+    if (kind_ == TxKind::Cw && r.cwDriveZero) return end(QStringLiteral("the drive went to 0%"), true);
     if (r.vox) return end(QStringLiteral("VOX came on"), true);
     if (keyedOther(kind_, r)) {
         // Another source (a PTT, TCI, serial) keyed MOX over MCP's key-down:

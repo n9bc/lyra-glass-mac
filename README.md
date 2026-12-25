@@ -59,7 +59,7 @@ QRZ lookups, uploads and the AI features need your own accounts or a local AI mo
 
 ## Build it
 
-You don't need to know how to program, but you will paste commands into Terminal, one at a time. Wait for each one to finish before you paste the next.
+You don't need to know how to program, but you will paste commands into Terminal, one at a time. Wait for each one to finish before you paste the next. Besides Xcode, the tools and the code take about 3 GB.
 
 1. Install **Xcode** from the App Store. Open it once and accept its license.
 2. Install **Homebrew** with the command on [brew.sh](https://brew.sh). When it finishes, run the commands it shows under "Next steps".
@@ -109,7 +109,7 @@ You don't need to know how to program, but you will paste commands into Terminal
 
 The radio engine shared with Lyra still uses Qt's Core and Gui libraries, which is why Homebrew installs `qt`. The interface doesn't use Qt.
 
-The first launch takes a few minutes while the signal processing tunes itself to your Mac. When macOS asks about devices on your local network, allow it, or Lyra Glass can't find the radio. The [build guide](docs/MACOS_BUILD.md) has the details.
+The first launch tunes the signal processing to your Mac. That can take 15 minutes, and it happens only once. Leave Lyra Glass open until the message closes. When macOS asks about devices on your local network, allow it, or Lyra Glass can't find the radio. The [build guide](docs/MACOS_BUILD.md) has the details.
 
 ### Update it
 
@@ -135,10 +135,11 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_PREFIX_PA
 cmake --build build --target lyra_glass -j8
 ```
 
-**Check for Updates**, in the Lyra Glass menu, only tells you about new versions of Rick's original Lyra. It doesn't download anything or update Lyra Glass.
+**Lyra Glass on GitHub**, in the Lyra Glass menu, opens this page, so you can see what has changed.
 
 ## What's unfinished
 
+- **CW transmit is still being worked on.** Try it into a dummy load before you use it on the air.
 - PureSignal and the antenna sweep have not been tested on a radio in Lyra Glass.
 - Radios other than the Hermes Lite 2 have not been tried.
 

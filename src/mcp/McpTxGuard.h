@@ -77,6 +77,7 @@ public:
         bool txInhibit = false;
         bool swrTripped = false;
         bool txLockout = false;       // a lockout (convert, RX-only transverter, a held key) holds TX off
+        bool cwDriveZero = false;     // CW at 0% drive on an HL2: refused, it would still send
         QString mode;                 // the transmit mode: "USB", "CWU" ...
         double drivePct = 0;          // what MOX, 2-Tone and CW key at, % of full drive
         double tuneDrivePct = 0;      // what TUNE keys at, % of full drive

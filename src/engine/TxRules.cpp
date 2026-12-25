@@ -12,6 +12,7 @@ Refusal keyDownGate(Source source, const GateInput &in)
     if (in.elevenRxOnly) return Refusal::ElevenRxOnly;
     if (in.bandReplay) return Refusal::BandReplay;
     if (!in.txEnabled) return Refusal::TxOff;
+    if (in.cwDriveZero) return Refusal::CwDriveZero;
     if (in.keyHeld) return Refusal::KeyHeld;
     if (source == Source::Mcp && !in.mcpAllowed) return Refusal::McpNotAllowed;
     return Refusal::None;
@@ -27,6 +28,7 @@ const char *reasonText(Refusal r)
     case Refusal::ElevenRxOnly: return "11 m is receive only";
     case Refusal::BandReplay: return "Transmit is off while the band replays. Click Live first.";
     case Refusal::TxOff: return "the console's TX switch is off";
+    case Refusal::CwDriveZero: return "the drive is at 0%, where the radio would still send CW";
     case Refusal::KeyHeld: return "a key or foot switch is still down";
     case Refusal::McpNotAllowed: return "MCP transmit is not allowed";
     }
@@ -41,6 +43,7 @@ const char *operatorText(Refusal r)
     case Refusal::XvtrRxOnly: return "This transverter is set to receive only.";
     case Refusal::ElevenRxOnly: return "11 m is receive only.";
     case Refusal::TxOff: return "TX is off. Turn it on to transmit.";
+    case Refusal::CwDriveZero: return "Drive is at 0%. Raise it to send CW.";
     case Refusal::KeyHeld: return "A key is held down at the radio. Release it or check its cable.";
     case Refusal::None:
     case Refusal::BandReplay:

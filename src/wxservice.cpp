@@ -6,6 +6,7 @@
 #include "wxservice.h"
 
 #include "prefs.h"
+#include "wxmetar.h"
 
 #include <QDateTime>
 #include <QDebug>
@@ -50,7 +51,6 @@ double bearingDeg(double lat1, double lon1, double lat2, double lon2) {
         std::sin(lat1 * r) * std::cos(lat2 * r) * std::cos(dlon);
     return std::fmod(std::atan2(y, x) / r + 360.0, 360.0);
 }
-double msToMph(double ms) { return ms * 2.23694; }
 } // namespace
 
 // Per-cycle accumulator: closest lightning (min), strongest wind (max),
@@ -249,19 +249,10 @@ void WxService::parseNwsAlerts(const QByteArray &body, PollCtx *ctx) const {
 }
 
 void WxService::parseMetar(const QByteArray &body, PollCtx *ctx) const {
-    const QJsonDocument doc = QJsonDocument::fromJson(body);
-    if (!doc.isObject()) return;
-    const QJsonObject props = doc.object().value(QStringLiteral("properties")).toObject();
-    auto val = [&props](const char *k) -> double {
-        const QJsonValue v = props.value(QLatin1String(k)).toObject().value(QStringLiteral("value"));
-        return v.isDouble() ? v.toDouble() : -1.0;   // null/absent -> -1
-    };
-    const double sMs = val("windSpeed");
-    const double gMs = val("windGust");
-    const double dir = val("windDirection");
-    if (sMs >= 0) ctx->windS = std::max(ctx->windS, msToMph(sMs));
-    if (gMs >= 0) ctx->windG = std::max(ctx->windG, msToMph(gMs));
-    if (dir >= 0 && ctx->windDir < 0) ctx->windDir = static_cast<int>(dir);
+    const MetarWind w = parseMetarWind(body);
+    if (w.sustainedMph >= 0) ctx->windS = std::max(ctx->windS, w.sustainedMph);
+    if (w.gustMph >= 0) ctx->windG = std::max(ctx->windG, w.gustMph);
+    if (w.dirDeg >= 0 && ctx->windDir < 0) ctx->windDir = w.dirDeg;
 }
 
 void WxService::parseAmbient(const QByteArray &body, PollCtx *ctx) const {

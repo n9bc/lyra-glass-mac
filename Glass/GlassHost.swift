@@ -156,9 +156,9 @@ import SwiftUI
         guard let main = NSApp.mainMenu else { return }
         for item in main.items where ["lyra.console.view", "lyra.glass.view", "lyra.glass.edit", "lyra.glass.help"].contains(item.identifier?.rawValue) { main.removeItem(item) }
         main.items.first?.submenu?.items.first { $0.identifier?.rawValue == "lyra.console.about" }?.title = "About Lyra Glass"
-        if let app = main.items.first?.submenu, !app.items.contains(where: { $0.action == #selector(checkForUpdates) }) {
+        if let app = main.items.first?.submenu, !app.items.contains(where: { $0.action == #selector(openGitHubPage) }) {
             let about = app.items.firstIndex { $0.identifier?.rawValue == "lyra.console.about" }
-            app.insertItem(entry("Check for Updates\u{2026}", #selector(checkForUpdates)), at: about.map { $0 + 1 } ?? 0)
+            app.insertItem(entry("Lyra Glass on GitHub", #selector(openGitHubPage)), at: about.map { $0 + 1 } ?? 0)
         }
         func put(_ menu: NSMenu, _ id: String, at index: Int) {
             let item = NSMenuItem(title: menu.title, action: nil, keyEquivalent: "")
@@ -332,7 +332,7 @@ import SwiftUI
         let desk = GlassDesk.shared!, cw = desk.keyer.cw
         desk.say(cw.useNextSet() ?? "CW macros: \(cw.setName)")
     }
-    @objc private static func checkForUpdates() { UpdatePrompt.run() }
+    @objc private static func openGitHubPage() { NSWorkspace.shared.open(URL(string: "https://github.com/n9bc/lyra-glass-mac")!) }
     @objc private static func showHelp(_ item: NSMenuItem) { HelpWindow.show(topic: item.representedObject as? String) }
     @objc private static func tidyCards(_ item: NSMenuItem) { GlassDesk.shared.tidy() }
 }

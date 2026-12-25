@@ -113,6 +113,8 @@ TxPort::Radio EngineTxPort::radio() const
     lockout = lockout || st->keyDownRefusal(lyra::engine::txrules::Source::Console)
                              == lyra::engine::txrules::Refusal::KeyHeld;
     r.txLockout = lockout;
+    r.cwDriveZero = st->keyDownRefusal(lyra::engine::txrules::Source::CwKeyer)
+        == lyra::engine::txrules::Refusal::CwDriveZero;
 
     const Prefs *pr = prefs_.data();
     // RX1's mode is the transmit mode, as the band plan's advisory takes it.
