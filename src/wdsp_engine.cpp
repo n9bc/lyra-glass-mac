@@ -215,7 +215,7 @@ constexpr double kAutoAgcKneeDeadbandDb  = 0.5;    // skip re-push if knee moves
 constexpr double kAgcFixedGainDb   = 20.0;
 
 // Step 5: WDSP spectral analyzer (panadapter) config.  Values mirror
-// the standard HL2 RX analyzer setup (fft 4096, window 4, kaiser 14).  pixels is
+// the standard HL2 RX analyzer setup (fft 4096, kaiser 14) but for the window.  pixels is
 // fixed (the panadapter scales it to its on-screen width).  overlap =
 // fft - feed-block so one FFT advances per IQ feed (smooth).  Detector
 // peak + recursive time-average for a stable display.  All tunable on
@@ -229,7 +229,10 @@ constexpr int    kAnFftSize     = 4096;
 // 4096-bin FFT had — cropping the centre 1/zoom of THIS stays smooth
 // (a 2048 pre-binned output cropped + stretched looked "chunky").
 constexpr int    kAnPixels      = 4096;    // dB output points
-constexpr int    kAnWindow      = 4;       // soft-knee window (ref default)
+// WDSP's window numbers (analyzer.c, new_window): 2 = Hann, 4 = Hamming.  Hamming's
+// far skirts (-46 to -71 dB) made a clean carrier look as if it splattered.
+constexpr int    kAnWindow      = 2;       // receive, RX1 and RX2
+constexpr int    kAnWindowTx    = 4;       // transmit (ref default)
 constexpr double kAnKaiserPi    = 14.0;
 constexpr int    kAnFrameRate   = 60;      // display fps — drives overlap,
                                            // max_w + averaging frame count.
@@ -1011,7 +1014,7 @@ void WdspEngine::configureAnalyzerForTx_locked() noexcept
         1, 1, flp,
         kTxFftSize,                 // §15.29 — 32768 (was kAnFftSize=4096)
         kBlockTx,                   // bf_sz (TX worker per-call sip1 read)
-        kAnWindow, kAnKaiserPi,
+        kAnWindowTx, kAnKaiserPi,
         overlap, 0,
         0.0, 0.0,
         kAnPixels, 1, 0,

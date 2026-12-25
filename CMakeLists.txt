@@ -1916,6 +1916,20 @@ if(APPLE)
     set_target_properties(test_s_meter PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
     add_test(NAME s_meter COMMAND test_s_meter)
 
+    # The receive spectrum shows a steady carrier clean and still shows key clicks:
+    # made-up IQ through the real engine and WDSP.  Built the same way.
+    #   ctest --test-dir build/glass -R '^rx_spectrum_window$'
+    add_executable(test_rx_spectrum_window EXCLUDE_FROM_ALL
+        scratch/test_rx_spectrum_window.cpp
+        "$<FILTER:$<TARGET_OBJECTS:lyra>,EXCLUDE,/src/main\\.cpp\\.o$>")
+    add_dependencies(test_rx_spectrum_window lyra)
+    target_include_directories(test_rx_spectrum_window PRIVATE src)
+    target_compile_options(test_rx_spectrum_window PRIVATE -fdeclspec)
+    target_compile_definitions(test_rx_spectrum_window PRIVATE ${_band_defs})
+    target_link_libraries(test_rx_spectrum_window PRIVATE ${_band_libs})
+    set_target_properties(test_rx_spectrum_window PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    add_test(NAME rx_spectrum_window COMMAND test_rx_spectrum_window)
+
     # A band's Full Output is saved only from a reading at full drive in use
     # (src/bridge/settings_page_pagain.cpp, HL2Stream::evalSwrProtect), on the
     # real stream with made-up watts.  Built the same way as test_band_replay.
