@@ -80,7 +80,7 @@ struct EarthGlobe: Sendable {
                 let latitude = north * .pi / 180, (up, across) = (sin(latitude), cos(latitude))
                 for column in 0..<w {
                     let east = region.west + (Double(column) + 0.5) / Double(w) * region.width, longitude = east * .pi / 180
-                    let height = light.map { across * (cos(longitude) * $0.x + sin(longitude) * $0.y) + up * $0.z } ?? 0.55
+                    let height = light.map { (s: SIMD3<Double>) -> Double in across * (cos(longitude) * s.x + sin(longitude) * s.y) + up * s.z } ?? 0.55
                     var color = shade(day.at(longitude: east, latitude: north), night.at(longitude: east, latitude: north), sun: height, toViewer: 1, moonlight: 0.45)
                     if grayLine, light != nil {
                         // Strongest in the middle and nothing at its edges, like the light itself.

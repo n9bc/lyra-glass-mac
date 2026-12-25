@@ -171,8 +171,14 @@ struct LightningFile {
 
     private static func floats(_ raw: [UInt8], _ count: Int) throws -> [Float] {
         guard raw.count >= count * 4 else { throw Broken() }
-        return (0..<count).map { i in
-            Float(bitPattern: UInt32(raw[i * 4]) | UInt32(raw[i * 4 + 1]) << 8 | UInt32(raw[i * 4 + 2]) << 16 | UInt32(raw[i * 4 + 3]) << 24)
+        var out = [Float](repeating: 0, count: count)
+        // Read whole: putting the four bytes together in one expression is more than Xcode 26 can type-check.
+        raw.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            for i in 0..<count {
+                let bits: UInt32 = bytes.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self)
+                out[i] = Float(bitPattern: UInt32(littleEndian: bits))
+            }
         }
+        return out
     }
 }
