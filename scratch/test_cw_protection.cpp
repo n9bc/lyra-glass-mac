@@ -14,6 +14,7 @@
 //   ctest --test-dir build -R '^cw_protection'
 
 #include "hl2_stream.h"
+#include "engine/TxController.h"
 #include "tx/CwKeyer.h"
 #include "wire/Ep6RecvThread.h"
 #include "wire/ForceCandC.h"
@@ -2830,6 +2831,246 @@ static void autoLna(Rig &r, const std::string &how) {
     receiving();
 }
 
+// ---- CW at 0% drive --------------------------------------------------------
+// The radio keys CW itself at the lowest of its 16 power steps, not at none.
+
+static const char *const kZeroText = "Drive is at 0%. Raise it to send CW.";
+constexpr int kDrive = 128;
+
+// Text: refused with its reason, stopped by the slider, and the rest is gone.
+static void zeroText(Rig &r) {
+    using lyra::engine::txrules::Source;
+    r.st.setMcpTxAllowed(true);
+    r.mode(kCwu);
+    r.st.setCwKeyerSpeedWpm(25);
+    const std::vector<std::function<void()>> ask = {
+        [&] { r.st.cwTypeAhead("PARIS PARIS PARIS"); },
+        [&] { r.st.cwQueueMessage("CQ TEST ", "N0CALL", " CQ TEST"); },
+        [&] { r.st.sendCw("PARIS PARIS PARIS", Source::Tci); },
+        [&] { r.st.sendCw("PARIS PARIS PARIS", Source::Mcp); },
+    };
+    for (size_t i = 0; i < ask.size(); ++i) {
+        std::printf("info: way %d\n", int(i));
+        r.st.setTxDriveLevel(i % 2);                  // raw 1 of 255 shows as 0% too
+        ask[i]();
+        REFUSED(i == 3 ? "" : kZeroText);             // MCP tells its client
+        CHECK(!r.st.cwKeyerBusy());
+        SAME(r.radio.rfDuring(500), 0);
+        r.st.setTxDriveLevel(2);                      // 1%
+        REFUSED("");
+        SAME(r.radio.rfDuring(500), 0);
+        ask[i]();
+        CHECK(r.radio.rfDuring(700) > 0);
+        r.st.setTxDriveLevel(i % 2);
+        spin(100);
+        CHECK(!r.st.cwKeyerBusy() && !paBit());
+        SAME(r.radio.rfDuring(500), 0);
+        r.st.setTxDriveLevel(kDrive);
+        SAME(r.radio.rfDuring(1500), 0);
+        spin(1500);
+    }
+    // The explicit locks come first, and neither gives the other's hold away.
+    r.st.setTxDriveLevel(0);
+    for (const By by : {By::TxOff, By::Inhibit}) {
+        const Block block{r, by};
+        block(true);
+        ask[0]();
+        REFUSED(block.why());
+        r.st.setTxDriveLevel(kDrive);
+        CHECK(!paBit());
+        REFUSED(block.why());
+        r.st.setTxDriveLevel(0);
+        block(false);
+        REFUSED(kZeroText);
+        CHECK(!paBit());
+        spin(2500);
+    }
+}
+
+// The KEY jack, a foot switch and MOX.
+static void zeroKey(Rig &r) {
+    r.mode(kCwu);
+    CHECK(paBit());
+    r.radio.key(true);
+    CHECK(r.radio.rfDuring(300) > 0);
+    r.st.setTxDriveLevel(0);                          // under the key
+    CHECK(!paBit());
+    spin(100);
+    SAME(r.radio.rfDuring(700), 0);
+    r.st.setTxDriveLevel(kDrive);                     // and it is still down
+    REFUSED(kHeldText);
+    SAME(r.radio.rfDuring(700), 0);
+    r.radio.key(false);
+    spin(kUpMs + 100);
+    CHECK(paBit());
+    REFUSED("");
+
+    r.st.setTxDriveLevel(0);
+    r.radio.key(true);
+    SAME(r.radio.rfDuring(500), 0);
+    REFUSED(kZeroText);
+    r.radio.key(false);
+    spin(500);
+    r.st.setTxDriveLevel(kDrive);
+    CHECK(paBit());
+    r.radio.key(true);
+    CHECK(r.radio.rfDuring(300) > 0);
+    r.radio.key(false);
+    spin(500);
+
+    // The mode, and a band whose drive is not 0%.
+    r.st.setTxDriveLevel(0);
+    r.mode(kUsb);
+    CHECK(paBit());
+    r.mode(kCwl);
+    CHECK(!paBit());
+    r.st.setRx1FreqHz(7030000);
+    CHECK(!paBit());
+    r.st.setTxDriveLevel(kDrive);
+    CHECK(paBit());
+    r.st.setTxDriveLevel(0);
+    r.st.setPaEnabled(false);                         // the operator's own switch
+    r.st.setTxDriveLevel(kDrive);
+    CHECK(!paBit() && !r.st.paEnabled());
+    r.st.setPaEnabled(true);
+    CHECK(paBit());
+
+    // MOX and the foot switch would give the key the PA.
+    r.st.setTxDriveLevel(0);
+    r.st.setHwPttEnabled(true);
+    r.radio.foot = true;
+    spin(300);
+    CHECK(!r.st.moxActive());
+    REFUSED(kZeroText);
+    r.radio.key(true);
+    SAME(r.radio.rfDuring(500), 0);
+    r.radio.key(false);
+    r.radio.foot = false;
+    spin(500);
+    r.st.requestMoxFromHwPtt(true);
+    r.st.requestMox(true);
+    spin(200);
+    CHECK(!r.st.moxActive());
+    r.st.requestMox(false);
+    r.st.setTxDriveLevel(kDrive);
+    r.st.requestMox(true);
+    spin(200);
+    CHECK(r.st.moxActive());
+    r.st.setTxDriveLevel(0);                          // under MOX
+    CHECK(!paBit());
+    spin(300);
+    CHECK(!r.st.moxActive());
+
+    // Voice is as before; into CW under MOX is not.
+    r.mode(kUsb);
+    r.st.requestMox(true);
+    spin(200);
+    CHECK(r.st.moxActive() && paBit());
+    REFUSED("");
+    r.mode(kCwu);
+    spin(300);
+    CHECK(!r.st.moxActive() && !paBit());
+}
+
+// Tune keys as it did, but opens no way for the key, whatever Tune's own drive is.
+static void zeroTune(Rig &r) {
+    using lyra::engine::TxController;
+    TxController tx(&r.st);
+    tx.setLive(true);
+    const auto tune = [&] { tx.press(TxController::Press::Tune); spin(300); };
+    r.st.setTxDriveLevel(0);
+    for (const int mode : {kUsb, kCwu}) {
+        r.mode(mode);
+        tune();
+        CHECK(r.st.moxActive() && r.st.tuneEnabled());
+        REFUSED("");
+        CHECK(paBit() == (mode == kUsb));
+        if (mode == kCwu) {
+            r.radio.key(true);
+            SAME(r.radio.rfDuring(500), 0);
+            r.st.setTuneDriveOverride(64);
+            SAME(r.radio.rfDuring(300), 0);
+            r.st.setTuneDriveOverride(-1);
+            r.radio.key(false);
+        }
+        tune();                                       // off again
+        CHECK(!r.st.moxActive() && !r.st.tuneEnabled());
+        CHECK(paBit() == (mode == kUsb));
+    }
+    // To 0% under Tune: it stays, the key doesn't.
+    r.st.setTxDriveLevel(kDrive);
+    spin(500);
+    tune();
+    CHECK(paBit());
+    r.st.setTxDriveLevel(0);
+    spin(200);
+    CHECK(r.st.moxActive() && r.st.tuneEnabled() && !paBit());
+    r.st.setTuneEnabled(false);                       // and no MOX is left behind it
+    spin(300);
+    CHECK(!r.st.moxActive());
+}
+
+// A fold isn't 0%, but the slider at 0 during one is.
+static void zeroFold(Rig &r) {
+    r.st.setFoldMinDrivePct(1);
+    r.st.setSwrProtectAction(1);
+    QObject::connect(&r.st, &HL2Stream::swrProtectCut, &r.st, [&] { r.radio.swr = 1.2; });
+    r.st.setTxDriveLevel(4);                          // to its floor of 1% in one step
+    r.mode(kCwu);
+    r.radio.swr = 10.0;
+    r.radio.keyByHand(25);
+    spin(2000);
+    std::printf("info: folded to raw %d\n", r.st.txDriveLevel());
+    CHECK(r.st.txDriveLevel() < 4);
+    CHECK(paBit() && r.radio.rfDuring(500) > 0);
+    r.st.setTxDriveLevel(0);
+    CHECK(!paBit());
+    spin(100);
+    SAME(r.radio.rfDuring(700), 0);
+}
+
+// 0% from the settings: held from the first word to the radio, and after a new link.
+static void zeroConnect(Rig &r) {
+    SAME(r.st.txDriveLevel(), 0);
+    r.mode(kCwu);
+    lyra::wire::ApolloTuner = 0x08;                   // whatever was there before
+    bool atStart = true;
+    startRadioOf(r.st, [&] { atStart = paBit(); return true; });
+    CHECK(!atStart && !paBit());
+    r.radio.key(true);
+    SAME(r.radio.rfDuring(700), 0);
+    reconnect(r);
+    SAME(r.radio.rfDuring(700), 0);
+    r.st.setTxDriveLevel(kDrive);
+    SAME(r.radio.rfDuring(700), 0);
+    r.radio.key(false);
+    spin(700);
+    CHECK(paBit());
+}
+
+// Protocol 2 has a drive that reaches none: nothing is refused there.
+static void zeroP2(Rig &r) {
+    r.radio.tick.stop();
+    r.st.setTxDriveLevel(0);
+    r.mode(kCwu);
+    CHECK(!paBit());
+    r.st.setP2DrivePath(true);
+    r.st.setP2CwHost(true);
+    CHECK(paBit());
+    r.st.requestMoxFromHwPtt(true);
+    spin(200);
+    CHECK(r.st.moxActive());
+    REFUSED("");
+    r.st.requestMoxFromHwPtt(false);
+    spin(300);
+    sendText(r, 25);
+    spin(500);
+    CHECK(r.st.moxActive() && r.st.cwKeyerBusy());
+    r.st.setP2CwHost(false);
+    r.st.setP2DrivePath(false);
+    CHECK(!paBit());
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     qputenv("QT_QPA_PLATFORM", "offscreen");
@@ -2858,6 +3099,7 @@ int main(int argc, char **argv) {
     st.setTxEnabled(true);
     if (c != "startup-inhibit") st.setTxInhibit(false);
     st.setPaEnabled(true);
+    if (c != "zero-connect") st.setTxDriveLevel(kDrive);   // CW needs some
     st.setSwrProtectEnabled(true);
     st.setSwrProtectAction(0);                // Cut
     runningOf(st) = true;
@@ -2980,6 +3222,12 @@ int main(int argc, char **argv) {
     else if (c == "lock-order") lockOrder(r);
     else if (c == "typing-again") typingAgain(r);
     else if (c == "host-keyed") hostKeyed(r);
+    else if (c == "zero-text") zeroText(r);
+    else if (c == "zero-key") zeroKey(r);
+    else if (c == "zero-tune") zeroTune(r);
+    else if (c == "zero-fold") zeroFold(r);
+    else if (c == "zero-connect") zeroConnect(r);
+    else if (c == "zero-p2") zeroP2(r);
     else if (c.rfind("lna-", 0) == 0) autoLna(r, c.substr(4));
     else return 2;
 

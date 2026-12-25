@@ -174,6 +174,9 @@ static void testRefusals()
         Rig g;
         check("send_cw in USB", g.code(g.guard->key(TxKind::Cw, {}, QStringLiteral("CQ"), {})) == QLatin1String("wrong_mode"));
         g.port.r.mode = QStringLiteral("CWU");
+        g.port.r.cwDriveZero = true;
+        check("send_cw at 0% drive", g.code(g.guard->key(TxKind::Cw, {}, QStringLiteral("CQ"), {})) == QLatin1String("drive_zero"));
+        g.port.r.cwDriveZero = false;
         check("set_mox in CW", g.code(g.guard->key(TxKind::Mox, 5, {}, {})) == QLatin1String("wrong_mode"));
         g.port.r.mode = QStringLiteral("AM");
         check("2-Tone in AM", g.code(g.guard->key(TxKind::TwoTone, 5, {}, {})) == QLatin1String("wrong_mode"));

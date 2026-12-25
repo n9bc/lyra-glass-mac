@@ -46,7 +46,8 @@ public:
     void requestMox(bool on, PttSource = PttSource::Manual) { key(on); }
     void requestMox(bool on, PttSource source, lyra::engine::txrules::Source gate);
     void requestMoxFromTci(bool on) { requestMox(on, PttSource::Tci, lyra::engine::txrules::Source::Tci); }
-    bool keyDownAllowed(lyra::engine::txrules::Source) { return allowed; }
+    bool keyDownAllowed(lyra::engine::txrules::Source, bool = false) { return allowed; }
+    std::atomic<bool> tuneEnabled_{false};
     bool moxActive() const { return moxActive_; }
     bool afterKeyup(std::function<void()> next);
     bool subEnabled() const { return false; }

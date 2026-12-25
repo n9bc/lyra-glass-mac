@@ -3326,6 +3326,7 @@ void HL2Stream::setP2DrivePath(bool on) {
         publishIoboardState();
     updateIoboardStatus();
     syncPaHold_();
+    syncCwDrive_();
 }
 
 QString HL2Stream::txCalKey_(const QString &logical) const {
@@ -3750,10 +3751,12 @@ void HL2Stream::setTxDriveLevel(int level) {
     // them.  Pure preventive clamp — it never trips, it just won't exceed
     // the ceiling.
     const int clamped = std::min(maxDriveRaw(), std::clamp(level, 0, 255));
+    if (swrFolded_) swrFoldPreDrive_ = clamped;
     const int prev    = txDriveLevel_.exchange(clamped, std::memory_order_relaxed);
     if (prev == clamped) return;
     // §5 (TX): prn->tx[0].drive_level (compose_case_10 C1).
     applyTxPower_(clamped);   // Stage 3 — RadioVolume drives the byte + fixed gain
+    syncCwDrive_();
     QSettings().setValue(lyra::rig::scope::rigKey(QStringLiteral("tx/driveLevel")), clamped);
     emit txDriveLevelChanged(clamped);
     // Operator-facing percent for the log line (gateware actually
@@ -3786,6 +3789,7 @@ void HL2Stream::applyDriveLevelNoPersist(int level) {
     const int prev    = txDriveLevel_.exchange(clamped, std::memory_order_relaxed);
     if (prev == clamped) return;
     applyTxPower_(clamped);   // Stage 3 — SWR fold backs off byte + digital level
+    syncCwDrive_();
     emit txDriveLevelChanged(clamped);
 }
 
@@ -4106,6 +4110,7 @@ void HL2Stream::setTuneEnabled(bool on) {
               tmLog, kTuneCwPitchHz, tone);
     }
     emit tuneEnabledChanged(on);
+    syncCwDrive_();                          // MOX that stays on after it isn't Tune
     // TUN while already keyed: a prior watts/SWR fold cut live drive and
     // lit PROT. armSwrProtect only runs on the MOX-on edge, so MOX-then-
     // Tune left the servo walking a ceiling the folded drive never reached.
@@ -4882,13 +4887,15 @@ lyra::engine::txrules::GateInput HL2Stream::locks_() const {
     in.xvtrRxOnly = xvtr_ && xvtr_->rxOnlyForRf(txFreqHz_.load(std::memory_order_relaxed));
     in.elevenRxOnly = txBlockedOnEleven();
     in.bandReplay = bandReplayOn();
+    in.cwDriveZero = cwDriveZero_();
     in.mcpAllowed = mcpTxAllowed_;
     return in;
 }
 
 lyra::engine::txrules::Refusal
-HL2Stream::keyDownRefusal(lyra::engine::txrules::Source gate) const {
+HL2Stream::keyDownRefusal(lyra::engine::txrules::Source gate, bool forTune) const {
     auto in = locks_();
+    if (forTune) in.cwDriveZero = false;     // paHoldDue_ keeps the KEY jack off the air
     // MOX gets the PA in spite of a hold, and under MOX the radio sends a key that is
     // down as a full carrier: nothing of the host's keys until it is up.  A foot
     // switch puts its own press on the line, so there only the key tip says so;
@@ -4899,8 +4906,8 @@ HL2Stream::keyDownRefusal(lyra::engine::txrules::Source gate) const {
     return lyra::engine::txrules::keyDownGate(gate, in);
 }
 
-bool HL2Stream::keyDownAllowed(lyra::engine::txrules::Source gate) {
-    const auto r = keyDownRefusal(gate);
+bool HL2Stream::keyDownAllowed(lyra::engine::txrules::Source gate, bool forTune) {
+    const auto r = keyDownRefusal(gate, forTune);
     if (r == lyra::engine::txrules::Refusal::None) {
         syncKeyBlock_();                     // so cwMayKey_ says so before any text is queued
         return true;
@@ -4983,6 +4990,18 @@ void HL2Stream::stopForLock_() {
     syncKeyBlock_();
 }
 
+void HL2Stream::syncCwDrive_() {
+    if (!cwDriveZero_()) {
+        syncKeyBlock_();
+    } else if (tuneEnabled_.load(std::memory_order_relaxed)) {   // it goes on
+        cwMayKey_.store(false, std::memory_order_relaxed);
+        dropCwKeying();
+        syncKeyBlock_();
+    } else {
+        stopForLock_();
+    }
+}
+
 void HL2Stream::setTxEnabled(bool on) {
     if (on == txEnabled_) return;
     txEnabled_ = on;
@@ -5006,7 +5025,9 @@ void HL2Stream::requestMox(bool on, PttSource source,
     // inhibit, the MP4-convert lockout, an RX-only transverter slot, the
     // console's TX switch and MCP's Allow transmit, per source.  Keyup
     // (on=false) ALWAYS passes so an in-flight TX can always fall back to RX.
-    if (on && !keyDownAllowed(gate)) return;
+    const bool forTune = tuneEnabled_.load(std::memory_order_relaxed)
+        && gate != lyra::engine::txrules::Source::FootSwitch;
+    if (on && !keyDownAllowed(gate, forTune)) return;
     requestedMox_ = on;
     afterKeyup_ = nullptr;   // a later key or unkey replaces a waiting one
     // Task #33 — Thetis-faithful PTT-source tracking (working
@@ -6134,9 +6155,11 @@ void HL2Stream::queueP2CwCarrier() {
 void HL2Stream::setP2CwHost(bool on) {
     const bool prev = p2CwHost_.exchange(on, std::memory_order_relaxed);
     if (prev == on) return;
-    if (on) return;
-    dropCwKeying();                          // or the rest waits for the next link
-    releaseP2CwCarrier();
+    if (!on) {
+        dropCwKeying();                      // or the rest waits for the next link
+        releaseP2CwCarrier();
+    }
+    syncCwDrive_();                          // 0% drive in CW is only the HL2's
 }
 
 void HL2Stream::releaseP2CwCarrier() {
@@ -6845,6 +6868,7 @@ void HL2Stream::setTxMode(int wdspMode) {
     // EnableCWKeyer): cw_enable on in CWL/CWU, off otherwise.  Must follow
     // the txMode_ store above (applyCwKeyerEnable reads it).
     applyCwKeyerEnable();
+    syncCwDrive_();
     // #109 — re-derive the PHROT run state on the mode edge: phase rotation
     // auto-disables in DIGU/DIGL (digital), re-enables in voice modes if the
     // operator toggle is on.  Must follow the txMode_ store above.

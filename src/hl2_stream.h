@@ -1600,8 +1600,10 @@ public:
     // armed behind it.  Logs nothing; keyDownAllowed() logs the refusal and
     // tells the operator (keyRefusedText), as noteKeyRefused() does for a caller
     // that asked keyDownRefusal().
-    lyra::engine::txrules::Refusal keyDownRefusal(lyra::engine::txrules::Source gate) const;
-    bool keyDownAllowed(lyra::engine::txrules::Source gate);
+    // forTune: for Tune's carrier, which 0% drive in CW doesn't refuse.
+    lyra::engine::txrules::Refusal keyDownRefusal(lyra::engine::txrules::Source gate,
+                                                  bool forTune = false) const;
+    bool keyDownAllowed(lyra::engine::txrules::Source gate, bool forTune = false);
     void noteKeyRefused(lyra::engine::txrules::Source gate, lyra::engine::txrules::Refusal why);
     // The gate's inputs owned outside the stream.  The console's TX switch
     // (TxController::live) and MCP's Allow transmit with no Stop since
@@ -2211,10 +2213,24 @@ private:
     // key is down is the key-down gate.
     enum PaHold : unsigned { kPaHoldCwStopped = 1u, kPaHoldKeyBlocked = 2u };
     void setPaHold_(PaHold why, bool on);
+    // But in CW at 0% drive MOX doesn't get it either: that is Tune, which makes no
+    // power in CW, or a MOX that is ending.
     bool paHoldDue_() const {
         return paHolds_ != 0 && !onProtocol2_()
-            && !requestedMox_ && !mox_.load(std::memory_order_relaxed);
+            && ((!requestedMox_ && !mox_.load(std::memory_order_relaxed))
+                || cwDriveZero_());
     }
+    // The HL2 keys CW itself, past the digital gain: only the power byte counts, and
+    // its lowest step is not off.  So 0% drive there means that nothing may key CW.
+    // 0% as the operator sees it, and the operator's own setting, not a fold's.
+    static bool showsAsZero_(int raw) { return std::lround(raw * 100.0 / 255.0) <= 0; }
+    bool cwDriveZero_() const {
+        const int m = txMode_.load(std::memory_order_relaxed);
+        return (m == 3 || m == 4) && !onProtocol2_()
+            && showsAsZero_(swrFolded_ ? swrFoldPreDrive_
+                                       : txDriveLevel_.load(std::memory_order_relaxed));
+    }
+    void syncCwDrive_();               // after anything cwDriveZero_() looks at changed
     void syncPaHold_();                // after host MOX came or went; cwStopText() too
 
     // While nothing may key (TX off, TX Inhibit or another lock of the key-down
@@ -3158,7 +3174,7 @@ private:
     int     swrProtectAction_ = 0;          // 0 = Cut (default), 1 = Fold
     int     foldMinDrivePct_  = kFoldMinDrivePctDefault;
     bool    swrFolded_        = false;      // a fold step has been applied
-    int     swrFoldPreDrive_  = 0;          // operator drive at fold start
+    int     swrFoldPreDrive_  = 0;          // operator drive at fold start, or as set since
     int     tuneFoldRaw_      = 255;        // Tune's own drive while folded; 255 = as set
     // #170a — Max TX drive cap (1..100 %; 100 = no cap).  Enforced in
     // setTxDriveLevel (every drive write funnels there) + the open

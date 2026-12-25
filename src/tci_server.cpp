@@ -2437,7 +2437,7 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
             // carrier armed for the next MOX.  Keys as Manual on the wire,
             // as the console's Tune button does.
             using lyra::engine::txrules::Source;
-            if (!stream_->keyDownAllowed(Source::Tci)) return;
+            if (!stream_->keyDownAllowed(Source::Tci, true)) return;
             stream_->setTuneEnabled(true);
             stream_->requestMox(true, lyra::ipc::HL2Stream::PttSource::Manual, Source::Tci);
         } else {

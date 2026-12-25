@@ -117,7 +117,7 @@ void TxController::press(Press p, lyra::engine::txrules::Source gate)
     // Ask the gate before arming TUNE / 2-Tone, so a refused key-down leaves
     // nothing armed for the next MOX to key.  keyDownRefusal covers live_:
     // the stream holds it as the gate's TX switch.
-    const Refusal r = (pl.keyDown && stream_) ? stream_->keyDownRefusal(gate) : Refusal::None;
+    const Refusal r = (pl.keyDown && stream_) ? stream_->keyDownRefusal(gate, p == Press::Tune) : Refusal::None;
     if (pl.count == 0) {
         qInfo().noquote() << "[txctl] refused: 2-Tone while Tune is armed";
     } else if (r != Refusal::None) {

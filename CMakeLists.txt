@@ -2007,6 +2007,7 @@ if(APPLE)
             tx-off-early p2-tx-off p2-refused host-keyed
             connect-frames end-tx-off end-inhibit end-trip end-limit
             held-stopped stuck-held live-key foot-bounces lock-order typing-again
+            zero-text zero-key zero-tune zero-fold zero-connect zero-p2
             lna-receive lna-text lna-key lna-mox lna-tune)
         string(REPLACE "-" "_" _name "${_case}")
         add_test(NAME cw_protection_${_name} COMMAND test_cw_protection ${_case})

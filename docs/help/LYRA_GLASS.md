@@ -105,7 +105,7 @@ Lyra Glass always starts with TX off, and nothing Lyra controls can transmit unt
 - **TUNE** sends a steady carrier. Use it on LSB or USB: on CW an HL2 makes no power with it.
 - **2-TONE** sends a test signal.
 - **Voice** picks one of your saved voices, with its microphone, EQ and compression settings.
-- **Drive** and **Tune** set the power for each.
+- **Drive** and **Tune** set the power for each. With **Drive** at 0% an HL2 sends no CW, from the KEY jack either: raise it first.
 - **Microphone**: click **Mic** on the Levels card to choose one.
 - **An amber frequency** on the Transmit card means you would transmit outside the band. On the small strip, MOX has an amber edge instead.
 - **TX Meters** also shows the radio's supply voltage and what its amplifier draws. A dash means the radio did not report it.
