@@ -139,7 +139,7 @@ cmake --build build --target lyra_glass -j8
 
 ## Before you transmit
 
-Transmit is still being worked on, CW most of all. **Try it into a dummy load first, stay at the radio while it sends, and don't rely on Lyra Glass as your only protection.** The newest transmit changes pass their automatic tests. On a real Hermes Lite 2 they have only been tried briefly, in slightly newer versions: voice at about 2 watts, and CW from the CW Console into a dummy load at about 1 watt.
+Transmit is still being worked on, CW most of all. **Try it into a dummy load first, stay at the radio while it sends, and don't rely on Lyra Glass as your only protection.** The newest transmit changes pass their automatic tests. The timing of the CW keyer is checked on a real Mac, not by GitHub, because GitHub's virtual Macs often wake a waiting program too late to measure it. On a real Hermes Lite 2 they have only been tried briefly, in slightly newer versions: voice at about 2 watts, and CW from the CW Console into a dummy load at about 1 watt.
 
 - **CW sounds too heavy.** Each dit and dah from the CW Console is 16 to 20 ms too long, and the gaps are too short by about as much. At 30 words per minute the gaps are only half as long as they should be. The first dit or dah of a message comes out short.
 - **You can transmit outside the band.** Lyra Glass warns you with an amber frequency, but it doesn't stop you.

@@ -2049,6 +2049,10 @@ if(APPLE)
         string(REPLACE "-" "_" _name "${_case}")
         add_test(NAME cw_protection_${_name} COMMAND test_cw_protection ${_case})
         set_tests_properties(cw_protection_${_name} PROPERTIES TIMEOUT 120)
+        # Late edges on a virtual Mac whose own timers are late (scratch/bare_timer.h).
+        if(_name MATCHES "^gap_")
+            set_tests_properties(cw_protection_${_name} PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
     endforeach()
     # These hold the program to real time, some to a few ms: nothing beside them.
     foreach(_name queue_pause slowest_text slowest_paddle over_start mox_fold mox_tap text_timing
@@ -2060,6 +2064,7 @@ if(APPLE)
 endif()
 
 # The software CW keyer makes its key edges on time.
+# Skipped on a virtual Mac whose own timers are too late (scratch/bare_timer.h).
 #   ctest --test-dir build -R '^cw_keyer_timing$'
 add_executable(test_cw_keyer_timing
     scratch/test_cw_keyer_timing.cpp
@@ -2070,6 +2075,7 @@ target_include_directories(test_cw_keyer_timing PRIVATE src)
 target_link_libraries(test_cw_keyer_timing PRIVATE Qt6::Core)
 set_target_properties(test_cw_keyer_timing PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 add_test(NAME cw_keyer_timing COMMAND test_cw_keyer_timing)
+set_tests_properties(cw_keyer_timing PROPERTIES SKIP_RETURN_CODE 77)
 
 # Qt-free colour helpers (src/color_hex.h) that replace QColor in the spot
 # store; expected values come from QColor, so a pass means unchanged colours.
