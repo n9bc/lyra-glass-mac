@@ -86,3 +86,9 @@ if(LYRA_CODESIGN_IDENTITY)
         COMMAND codesign --force --deep --sign "${LYRA_CODESIGN_IDENTITY}" "$<TARGET_BUNDLE_DIR:lyra_glass>")
 endif()
 add_custom_command(TARGET lyra_glass POST_BUILD ${GLASS_STAGE} COMMENT "Finishing Lyra Glass.app" VERBATIM)
+# That step runs only when the app is linked, so a new DSP library links it again. Without this, the
+# app kept the old library when nothing else had changed. Ninja stops if the file isn't there, so an
+# app without the library still builds.
+if(EXISTS "${LYRA_WDSP_DYLIB}")
+    set_property(TARGET lyra_glass APPEND PROPERTY LINK_DEPENDS "${LYRA_WDSP_DYLIB}")
+endif()
