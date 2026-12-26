@@ -85,21 +85,33 @@ set -e
 cd ~/lyra-glass-mac
 cmake --build build --target test_wx_metar test_rx_spectrum_window test_cw_protection test_tx_rules test_tx_keying_limit test_mcp_tx_guard \
     test_cw_keyer_timing test_hover_listen test_tune_drive_limits test_first_control_frames
+# How late this machine wakes a thread, before and after the tests. It measures only: it fails nothing.
+timer_probe() {
+    echo "#### timer probe, $1 ctest:"
+    ~/timer_probe || echo "#### timer probe FAILED, status $?"
+}
+clang++ -std=c++20 -O2 -Isrc .github/readme-test/timer_probe.cpp src/platform/thread_priority.cpp -o ~/timer_probe \
+    || echo "#### timer probe DID NOT COMPILE, status $?"
+timer_probe before
 # A test may be tried again, but never in silence: whatever failed once is listed and flagged on the run's page.
 set +e
 ctest --test-dir build --repeat until-pass:4 --output-on-failure --no-tests=error \
     -R '^(wx_metar|rx_spectrum_window|cw_protection_.*|cw_keyer_timing|tx_rules|tx_keying_limit|mcp_tx_guard|hover_listen|tune_drive_limits.*|first_control_frames)$' \
     > ~/ctest.log 2>&1
 RESULT=$?
+timer_probe after
 set -e
 cat ~/ctest.log
 echo "#### failed at least once, with the number of failed tries:"
 sed -nE 's/.*Test +#[0-9]+: ([A-Za-z0-9_]+) .*\*\*\*.*/\1/p' ~/ctest.log | sort | uniq -c | while read -r TIMES NAME; do
     echo "$NAME $TIMES"; echo "::warning::$NAME failed $TIMES of up to 4 tries"
 done
-[[ $RESULT == 0 ]]
+# The Swift tests run even when ctest failed. Either failure fails the job.
 cd Observatory
-swift test --filter 'FirstRunSetup|UpdateCheck|WhatsWrong|HoverListen|ControlsWiring|WindowFrameRules|Lightning'
+SWIFT=0
+swift test --filter 'FirstRunSetup|UpdateCheck|WhatsWrong|HoverListen|ControlsWiring|WindowFrameRules|Lightning' || SWIFT=$?
+echo "#### ctest status $RESULT, swift test status $SWIFT"
+[[ $RESULT == 0 && $SWIFT == 0 ]]
 T
 fresh_shell "$HOME/tests.zsh"
 say "Everything passed"; df -h "$HOME" | tail -1; du -sh "$HOME/lyra-glass-mac" /opt/homebrew
