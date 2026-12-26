@@ -84,7 +84,8 @@ cat > "$HOME/tests.zsh" <<'T'
 set -e
 cd ~/lyra-glass-mac
 cmake --build build --target test_wx_metar test_rx_spectrum_window test_cw_protection test_tx_rules test_tx_keying_limit test_mcp_tx_guard \
-    test_cw_keyer_timing test_hover_listen test_tune_drive_limits test_first_control_frames
+    test_cw_keyer_timing test_hover_listen test_tune_drive_limits test_first_control_frames \
+    test_aamix_close test_wdsp_channel_close
 # How late this machine wakes a thread, before and after the tests. It measures only: it fails nothing.
 probes() {
     for PROBE in timer_probe keyer_probe; do
@@ -108,7 +109,7 @@ run_tests() {
 skipped_gaps() { sed -nE 's/.* - (cw_protection_gap_[a-z0-9_]+) \(Skipped\)$/\1/p' ~/round.log; }
 set +e
 RESULT=0
-run_tests '^(wx_metar|rx_spectrum_window|cw_protection_.*|cw_keyer_timing|tx_rules|tx_keying_limit|mcp_tx_guard|hover_listen|tune_drive_limits.*|first_control_frames)$'
+run_tests '^(wx_metar|rx_spectrum_window|cw_protection_.*|cw_keyer_timing|tx_rules|tx_keying_limit|mcp_tx_guard|hover_listen|tune_drive_limits.*|first_control_frames|aamix_close|wdsp_channel_close)$'
 # ctest doesn't try a skipped test again. A gap test, skipped for a rare stall, gets three more rounds.
 for ROUND in 1 2 3; do
     SKIPPED=$(skipped_gaps | paste -sd '|' -)
