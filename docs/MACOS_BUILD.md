@@ -30,8 +30,8 @@ This fetches WDSP 2.11 from the TAPR `OpenHPSDR-wdsp` repository, checks that
 it is the exact commit Lyra expects, and builds `build/_native/libwdsp.dylib`.
 Set `WDSP_UPSTREAM` to another clone's URL or path to fetch it from there.
 
-Run the script again whenever `third_party/wdsp_posix/include/` changes,
-because those files are compiled into the library.
+Run the script again whenever `third_party/wdsp_posix/` changes, because
+those files go into the library.
 
 ## 3. Build the app
 

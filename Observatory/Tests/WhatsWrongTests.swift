@@ -498,7 +498,9 @@ struct WhatsWrongTests {
             $0.transmit.paCapture = false
         }
         #expect(all.map(\.cause).prefix(4) == ["TX Inhibit is on", "TX is off", "Drive is at 0%", "The radio\u{2019}s power amplifier is switched off"])
-        #expect(all.map(\.kind) == all.map(\.kind).sorted { $0 == .stopping && $1 == .check })
+        let kinds = all.map(\.kind)
+        let stoppingFirst = kinds.sorted { (a, b) -> Bool in a == .stopping && b == .check }
+        #expect(kinds == stoppingFirst)
         #expect(all.count == 6 && Set(all.map(\.id)).count == all.count)
     }
 

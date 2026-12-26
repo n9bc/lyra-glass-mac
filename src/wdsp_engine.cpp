@@ -1405,13 +1405,13 @@ void WdspEngine::closeRx1()
     // mix_main exits (its Outbound stops calling dispatchAudioFrame)
     // while WdspEngine sink-dispatch state remains valid.
     // destroy_aamix's first action (aamix.c:215-218) = clear run +
-    // release every Ready semaphore + Sleep(2) for the thread to die.
+    // release every Ready semaphore + wait for the thread to end.
     if (aaMix_ != nullptr) {
         lyra::wire::destroy_aamix(aaMix_, 0);
         aaMix_ = nullptr;
         // P0.c: clear the outbound context AFTER the mixer thread
-        // is gone (destroy_aamix's Sleep(2) posture) so a late
-        // Outbound can never run against a stale engine.
+        // is gone (destroy_aamix waits for it, 2 s at most) so a
+        // late Outbound can't run against a stale engine.
         g_aamixOutboundSelf = nullptr;
     }
     if (nbCreated_ && api.destroy_nobEXT) {

@@ -37,8 +37,10 @@ above.
 Lyra Glass loads WDSP as a separate library (`libwdsp.dylib`) and
 calls into it from native C++.  `tools/build_wdsp_macos.sh` builds
 that library from Warren Pratt's published source, whose original
-copyright and license are preserved.  WDSP itself is not included
-in this repository.
+copyright and license are preserved.  The script changes one file,
+`channel.c`, so that closing a channel waits for its thread to end
+(`third_party/wdsp_posix/channel-close.patch`, December 2026).  WDSP
+itself is not included in this repository.
 
 Source-level WDSP ports (where Lyra-cpp incorporates WDSP source
 directly rather than calling the library — e.g. parts of the

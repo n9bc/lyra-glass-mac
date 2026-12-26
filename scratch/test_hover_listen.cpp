@@ -473,9 +473,9 @@ int main(int argc, char **argv) {
     // On and off with the receiver running, then quit while listening.
     for (int i = 0; i < 6; ++i) { we.setHoverListenEnabled(true); again(); spin(40); we.setHoverListenEnabled(false); }
     we.setHoverListenEnabled(true); again(); spin(200);
+    airQuit = true; feeder.join();               // as in the app, where the radio stops first
     we.shutdown();
     CHECK(!we.hoverListening()); CHECK(!start(false, kAt));
-    airQuit = true; feeder.join();
 
     std::printf(failures ? "%d FAILED\n" : "hover_listen: all passed\n", failures);
     std::fflush(stdout);

@@ -1,0 +1,54 @@
+WDSP frees a channel 25 ms after telling its thread to stop, without checking that the
+thread has ended.  A thread held up for longer goes on working in freed memory.  With this
+the close waits for it.  WDSP is by Warren Pratt, NR0V, and keeps its own license;
+tools/build_wdsp_macos.sh applies this to a copy of its channel.c.
+
+--- a/channel.c
++++ b/channel.c
+@@ -27,10 +27,30 @@
+ #include "comm.h"
+ 
+ struct _ch ch[MAX_CHANNELS];
++
++// Lyra Glass, December 2026: 1 while a channel's wdspmain thread is running.  Kept here, not
++// in struct _ch, so that no other file changes.
++static volatile long main_running[MAX_CHANNELS];
++
++static void main_ended (void* pargs)
++{
++	InterlockedBitTestAndReset (&main_running[(int)(uintptr_t)pargs], 0);
++}
++
++// wdspmain ends by returning, or by _endthread() in dexchange(), which is pthread_exit() here.
++// A cleanup handler sees both.
++static void run_main (void* pargs)
++{
++	pthread_cleanup_push (main_ended, pargs);
++	wdspmain (pargs);
++	pthread_cleanup_pop (1);
++}
+ 
+ void start_thread (int channel)
+ {
+-	HANDLE handle = (HANDLE) _beginthread(wdspmain, 0, (void *)(uintptr_t)channel);
++	InterlockedBitTestAndSet (&main_running[channel], 0);
++	HANDLE handle = (HANDLE) _beginthread(run_main, 0, (void *)(uintptr_t)channel);
++	if (handle == (HANDLE)-1) InterlockedBitTestAndReset (&main_running[channel], 0);
+ 	//SetThreadPriority(handle, THREAD_PRIORITY_HIGHEST);
+ }
+ 
+@@ -108,6 +128,14 @@
+ 	InterlockedBitTestAndSet (&ch[channel].iob.pc->exec_bypass, 0);
+ 	ReleaseSemaphore (a->Sem_BuffReady, 1, 0);
+ 	Sleep (25);
++	// Lyra Glass, December 2026: the thread can be held up for longer, and the caller frees what
++	// it uses.  So wait for its end.  A flush may have taken the signal above, so repeat it, but
++	// not each time: flush_iobuffs() empties the semaphore until 1 ms passes without one.
++	for (int ms = 1; InterlockedAnd (&main_running[channel], 1); ms++)
++	{
++		if (ms % 10 == 0) ReleaseSemaphore (a->Sem_BuffReady, 1, 0);
++		Sleep (1);
++	}
+ }
+ 
+ void post_main_destroy (int channel)
