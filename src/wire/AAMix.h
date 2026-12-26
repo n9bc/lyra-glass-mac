@@ -110,6 +110,7 @@ typedef struct _aamix
 		int dtimeout;
 		int utimeout;
 	} slew;
+	volatile long threadup;						// Lyra deviation (documented): 1 while the mixer thread may still use this
 } aamix, *AAMIX;
 
 // Reference aamix.h:87-122 (verbatim):

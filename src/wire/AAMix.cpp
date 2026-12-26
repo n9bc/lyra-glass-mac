@@ -18,15 +18,50 @@
 //   * `AvSetMmThreadPriority(hTask, 2)` carries an explicit
 //     (AVRT_PRIORITY) cast — C++ refuses the C int→enum implicit
 //     conversion; the value (2 = AVRT_PRIORITY_HIGH) is verbatim.
+//   * Lyra deviation (documented): a close waits for the mixer thread
+//     to end.  The reference gives it Sleep(2), but Outbound runs
+//     outside cs_out, so a slow one outlived the mixer's memory.
 
 #include "wire/cmcomm.h"
 #include "wire/AAMix.h"
 #include "wire/wdspcalls.h"
 
+#include <chrono>
+#include <stdio.h>
+
 namespace lyra::wire {
 
 #define MAX_EXT_AAMIX	(4)									// maximum number of AAMIXs called from outside wdsp
 __declspec (align (16)) AAMIX paamix[MAX_EXT_AAMIX];		// array of pointers for AAMIXs used EXTERNAL to wdsp
+
+// How long destroy_aamix waits for the thread, ms.  Outbound takes locks, so a wait
+// without an end could hang the app.
+#define MIXTHREAD_WAIT	(2000)
+
+// Ends the mixer thread.  Clearing the flag is its last touch of `a`: the closer may
+// free it from then on.
+static void end_mixthread (AAMIX a)
+{
+	InterlockedBitTestAndReset (&a->threadup, 0);
+	_endthread();
+}
+
+// Call with run clear.  Waits for the mixer thread to end, up to `timeout` ms (0: for
+// as long as it takes).  Returns 0 if it is still running.
+static int wait_mixthread (AAMIX a, int timeout)
+{
+	int i, n;
+	const auto until = std::chrono::steady_clock::now () + std::chrono::milliseconds (timeout);
+	for (n = 1; _InterlockedAnd (&a->threadup, 1); n++)
+	{
+		if (timeout && std::chrono::steady_clock::now () > until) return 0;
+		Sleep (1);
+		if (n % 10 == 0)								// it waits for every active input, so wake it again
+			for (i = 0; i < a->ninputs; i++)
+				ReleaseSemaphore (a->Ready[i], 1, 0);
+	}
+	return 1;
+}
 
 void mix_main (void *pargs)
 {
@@ -44,15 +79,15 @@ void mix_main (void *pargs)
 		(*a->Outbound)(a->outbound_id, a->outsize, a->out);
 		// WriteAudio (30.0, 48000, a->outsize, a->out, 3);
 	}
-	_endthread();
+	end_mixthread (a);
 }
 
 void start_mixthread (AAMIX a)
 {
-	// (C4189 suppressed: the reference keeps `handle` for its
-	// commented-out SetThreadPriority line — verbatim text wins.)
-#pragma warning(suppress: 4189)
+	InterlockedBitTestAndSet (&a->threadup, 0);			// before the thread can end
 	HANDLE handle = (HANDLE) _beginthread(mix_main, 0, (void *)a);
+	if (handle == (HANDLE)(intptr_t) -1)
+		InterlockedBitTestAndReset (&a->threadup, 0);	// no thread, so nothing to wait for
 	//SetThreadPriority (handle, THREAD_PRIORITY_HIGHEST);
 }
 
@@ -217,7 +252,11 @@ void destroy_aamix (void* ptr, int id)
 	InterlockedBitTestAndReset (&a->run, 0);
 	for (i = 0; i < a->ninputs; i++)
 		ReleaseSemaphore (a->Ready[i], 1, 0);
-	Sleep (2);
+	if (!wait_mixthread (a, MIXTHREAD_WAIT))
+	{	// Outbound is stuck.  Leak the mixer: the thread still uses it.
+		fprintf (stderr, "[aamix] mixer thread did not end; its memory is kept\n");
+		return;
+	}
 	DeleteCriticalSection (&a->cs_out);
 	for (i = 0; i < a->ninputs; i++)
 	{
@@ -430,7 +469,7 @@ void xaamix (AAMIX a)
 	if (!_InterlockedAnd (&a->run, 1))
 	{
 		LeaveCriticalSection (&a->cs_out);
-		_endthread();
+		end_mixthread (a);
 		return; //MW0LGE_21j
 	}
 	memset (a->out, 0, a->outsize * sizeof (complex));
@@ -487,7 +526,9 @@ void close_mixer (AAMIX a)
 	for (i = 0; i < a->ninputs; i++)
 		ReleaseSemaphore(a->Ready[i], 1, 0);			// be sure the mixer thread can pass WaitForMultipleObjects in main()
 	LeaveCriticalSection (&a->cs_out);					// let the thread pass to the trap in xaamix()
-	Sleep (2);											// wait for the mixer thread to die
+	wait_mixthread (a, 0);								// wait for the mixer thread to die: callers free what it uses, and
+														// open_mixer() would set run again for a late one.  There is no limit,
+														// so a stuck Outbound hangs this; the app only calls it with no thread.
 	for (i = 0; i < a->ninputs; i++)
 		flush_mix_ring (a, i);							// restore rings to pristine condition
 }

@@ -2351,6 +2351,17 @@ if(APPLE)
     target_include_directories(test_wdsp_posix_semaphore PRIVATE
         third_party/wdsp_posix/include)
 
+    # Closing the audio mixer must wait for its thread to end: a slow Outbound used
+    # the mixer after it was freed.
+    # Build + run:  cmake --build build --target test_aamix_close && ctest --test-dir build -R '^aamix_close$'
+    add_executable(test_aamix_close EXCLUDE_FROM_ALL
+        scratch/test_aamix_close.cpp
+        src/wire/AAMix.cpp
+        src/wire/cmcomm.cpp
+    )
+    target_include_directories(test_aamix_close PRIVATE src)
+    target_compile_options(test_aamix_close PRIVATE -fdeclspec)
+    add_test(NAME aamix_close COMMAND test_aamix_close)
 endif()
 
 # LyraDSP test harness (ctest label `lyradsp`).
