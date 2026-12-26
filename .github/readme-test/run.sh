@@ -79,6 +79,13 @@ nm "$APP/Contents/MacOS/Lyra Glass" | grep readme_update_probe
 open "$APP"; check_app after-update
 pkill -x "Lyra Glass" || true
 
+say "A new signal processing library alone gets into the app"
+sleep 5; touch "$HOME/lyra-glass-mac/build/_native/libwdsp.dylib"
+echo 'cmake --build ~/lyra-glass-mac/build --target lyra_glass -j8' > "$HOME/library-only.zsh"
+fresh_shell "$HOME/library-only.zsh"
+# The copy keeps the file's time, so the same time means it was copied again.
+[[ "$(stat -f %m "$HOME/lyra-glass-mac/build/_native/libwdsp.dylib")" == "$(stat -f %m "$APP/Contents/MacOS/_native/libwdsp.dylib")" ]]
+
 say "Tests for the newest fixes"
 cat > "$HOME/tests.zsh" <<'T'
 set -e
