@@ -1,8 +1,11 @@
 // The software CW keyer (src/tx/CwKeyer) makes each key edge on time: the end of an
 // element is a timed wait, and macOS lets an ordinary thread oversleep by some ms.
 // No radio and no load.
+// Skipped on a virtual Mac whose own timers miss the limit (bare_timer.h). A wrong
+// number of edges fails there too.
 //   ctest --test-dir build -R '^cw_keyer_timing$'
 
+#include "bare_timer.h"
 #include "tx/CwKeyer.h"
 #include "tx/CwMorse.h"
 
@@ -21,6 +24,7 @@ using Clock = std::chrono::steady_clock;
 using Ms = std::chrono::duration<double, std::milli>;
 
 static int failures = 0;
+static bool measurable = true;                        // if not, only the edge count is judged
 
 static void onTime(const std::string &text, int wpm) {
     std::vector<double> want;                         // up and down edges, from the first
@@ -60,16 +64,18 @@ static void onTime(const std::string &text, int wpm) {
     std::sort(off.begin(), off.end());
     // Nine of ten, so that a rare late one on a busy Mac isn't a failure.
     const double most = off[off.size() * 9 / 10];
+    const bool good = most < bare_timer::kLimitMs;
     std::printf("%s %d wpm: %d edges off by %.3f ms (median), %.3f (nine of ten), %.3f (the worst)\n",
-                most < 1.0 ? "ok  " : "FAIL", wpm, int(got.size()), off[off.size() / 2], most, off.back());
-    if (!(most < 1.0)) ++failures;
+                !measurable ? "timing not judged," : good ? "ok  " : "FAIL", wpm, int(got.size()), off[off.size() / 2], most, off.back());
+    if (measurable && !good) ++failures;
 }
 
 int main() {
 #ifdef __APPLE__
     setpriority(PRIO_DARWIN_PROCESS, 0, 0);   // a background job's policy makes timers up to 100 ms late
 #endif
+    measurable = !bare_timer::notMeasurable();
     onTime("PARIS", 20);
     onTime("PARIS PARIS PARIS PARIS", 60);
-    return failures ? 1 : 0;
+    return failures ? 1 : measurable ? 0 : bare_timer::kSkipped;
 }

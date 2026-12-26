@@ -145,6 +145,7 @@ TX off keeps the radio's power amplifier off. It can't stop what the radio does 
 
 These are not fixed yet. Try transmitting into a dummy load first, and stay at the radio while it sends.
 
+- **CW marks** from the CW Console are 16 to 20 ms too long, and the gaps are too short by about as much. At 30 words per minute the gaps are only half as long as they should be. The first dit or dah of a message comes out short.
 - **Band edges**: Lyra warns you, but it doesn't stop you from transmitting outside the band.
 - **A crash or a lost connection**: Lyra can't stop the radio then. The radio has to stop by itself, and how long that takes has not been measured.
 - **SWR protection** needs about a third of a second to act, and sometimes longer.
