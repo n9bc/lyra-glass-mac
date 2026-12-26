@@ -86,20 +86,26 @@ cd ~/lyra-glass-mac
 cmake --build build --target test_wx_metar test_rx_spectrum_window test_cw_protection test_tx_rules test_tx_keying_limit test_mcp_tx_guard \
     test_cw_keyer_timing test_hover_listen test_tune_drive_limits test_first_control_frames
 # How late this machine wakes a thread, before and after the tests. It measures only: it fails nothing.
-timer_probe() {
-    echo "#### timer probe, $1 ctest:"
-    ~/timer_probe || echo "#### timer probe FAILED, status $?"
+probes() {
+    for PROBE in timer_probe keyer_probe; do
+        echo "#### $PROBE, $1 ctest:"
+        ~/$PROBE || echo "#### $PROBE FAILED, status $?"
+    done
 }
 clang++ -std=c++20 -O2 -Isrc .github/readme-test/timer_probe.cpp src/platform/thread_priority.cpp -o ~/timer_probe \
-    || echo "#### timer probe DID NOT COMPILE, status $?"
-timer_probe before
+    || echo "#### timer_probe DID NOT COMPILE, status $?"
+QT=/opt/homebrew/opt/qt/lib
+clang++ -std=c++20 -O2 -Isrc -F$QT -I$QT/QtCore.framework/Headers .github/readme-test/keyer_probe.cpp \
+    src/tx/CwKeyer.cpp src/tx/CwMorse.cpp src/platform/thread_priority.cpp -framework QtCore -Wl,-rpath,$QT -o ~/keyer_probe \
+    || echo "#### keyer_probe DID NOT COMPILE, status $?"
+probes before
 # A test may be tried again, but never in silence: whatever failed once is listed and flagged on the run's page.
 set +e
 ctest --test-dir build --repeat until-pass:4 --output-on-failure --no-tests=error \
     -R '^(wx_metar|rx_spectrum_window|cw_protection_.*|cw_keyer_timing|tx_rules|tx_keying_limit|mcp_tx_guard|hover_listen|tune_drive_limits.*|first_control_frames)$' \
     > ~/ctest.log 2>&1
 RESULT=$?
-timer_probe after
+probes after
 set -e
 cat ~/ctest.log
 echo "#### failed at least once, with the number of failed tries:"

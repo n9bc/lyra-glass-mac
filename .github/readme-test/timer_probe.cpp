@@ -3,6 +3,7 @@
 //   clang++ -std=c++20 -O2 -Isrc .github/readme-test/timer_probe.cpp src/platform/thread_priority.cpp
 
 #include "platform/thread_priority.h"
+#include "thread_priority_now.h"
 
 #include <algorithm>
 #include <chrono>
@@ -86,18 +87,23 @@ static void measure(const char *name, const std::function<void()> &prepare, Ns (
                     void (*waitUntil)(Ns)) {
     std::vector<double> late;
     late.reserve(130);
+    PriorityRange before, awake;
     std::thread([&] {
         prepare();
+        before.read();
         Ns deadline = now();
         for (int i = 0; i < 130; ++i) {
             deadline += (i < 100 ? 20 : 60) * kMs;    // deadlines are absolute, like the keyer's
             waitUntil(deadline);
             late.push_back(double(now() - deadline) / kMs);
+            awake.read();                             // after the clock, so it adds nothing
         }
     }).join();
     std::sort(late.begin(), late.end());
     std::printf("%-42s %d waits late by %.3f ms (median), %.3f (nine of ten), %.3f (the worst)\n",
                 name, int(late.size()), late[late.size() / 2], late[late.size() * 9 / 10], late.back());
+    before.print("at the start");
+    awake.print("after the waits");
 }
 
 static void printSysctl(const char *name) {
