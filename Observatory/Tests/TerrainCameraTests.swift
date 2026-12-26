@@ -209,7 +209,10 @@ final class TerrainOrbitRendererTests: XCTestCase {
         let orbited = pixels(try r.renderOffscreen(grid: SampleImagery.terrainGrid(), size: size))
         XCTAssertNotEqual(front, orbited)
         // Not an empty frame: the surface still covers a good part of the pane.
-        let lit = stride(from: 0, to: orbited.count, by: 4).filter { Int(orbited[$0]) + Int(orbited[$0 + 1]) + Int(orbited[$0 + 2]) > 60 }
+        let lit = stride(from: 0, to: orbited.count, by: 4).filter { (at: Int) -> Bool in
+            let sum: Int = Int(orbited[at]) + Int(orbited[at + 1]) + Int(orbited[at + 2])
+            return sum > 60
+        }
         XCTAssertGreaterThan(lit.count, 320 * 160 / 40)
     }
 }

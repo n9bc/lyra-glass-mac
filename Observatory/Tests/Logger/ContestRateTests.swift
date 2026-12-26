@@ -220,9 +220,10 @@ struct ContestRateTests {
         // Red, green and blue; the alpha is before or after them.
         let colors = with.bitmapFormat.contains(.alphaFirst) ? 1..<4 : 0..<3
         // More than the black behind it all.
-        let lastBefore = (0..<with.pixelsHigh).last { y in
-            (column..<with.pixelsWide).contains { x in colors.contains { old[y * row + x * pixel + $0] > 12 } }
-        } ?? 0
+        let lastLit: Int? = (0..<with.pixelsHigh).last { (y: Int) -> Bool in
+            (column..<with.pixelsWide).contains { (x: Int) -> Bool in colors.contains { old[y * row + x * pixel + $0] > 12 } }
+        }
+        let lastBefore: Int = lastLit ?? 0
         var changed = CGRect.null
         for y in 0..<with.pixelsHigh where old[y * row..<(y + 1) * row] != new[y * row..<(y + 1) * row] {
             for x in 0..<with.pixelsWide {
