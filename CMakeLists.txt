@@ -2350,11 +2350,36 @@ if(APPLE)
     )
     target_include_directories(test_wdsp_posix_semaphore PRIVATE
         third_party/wdsp_posix/include)
+
 endif()
 
 # LyraDSP test harness (ctest label `lyradsp`).
 if(APPLE)
     add_subdirectory(tests/lyradsp)
+
+    # Closing a WDSP channel must wait for the channel's thread to end.  The patched
+    # channel.c, with stand-ins for all it calls.  tools/build_wdsp_macos.sh leaves that
+    # file behind, so run it before configuring.
+    #   cmake --build build --target test_wdsp_channel_close && ctest --test-dir build -R '^wdsp_channel_close$'
+    set(_wdsp_channel_c "${CMAKE_SOURCE_DIR}/build/wdsp-macos/obj/channel.c")
+    lyra_wdsp211_source_ok(_wdsp_close_ok _wdsp_close_reason)
+    if(_wdsp_close_ok AND LYRA_FFTW3_INCLUDE_DIR AND EXISTS "${_wdsp_channel_c}")
+        add_executable(test_wdsp_channel_close EXCLUDE_FROM_ALL
+            scratch/test_wdsp_channel_close.c "${_wdsp_channel_c}")
+        target_include_directories(test_wdsp_channel_close PRIVATE
+            third_party/wdsp_posix/include
+            "${LYRA_WDSP211_SOURCE_DIR}"
+            "${LYRA_FFTW3_INCLUDE_DIR}")
+        # As lyra_add_wdsp211_library() builds the WDSP sources.
+        target_compile_options(test_wdsp_channel_close PRIVATE
+            "SHELL:-include ${CMAKE_SOURCE_DIR}/src/lyradsp/wdsp_static_prefix.h"
+            -Wno-implicit-int -Wno-implicit-function-declaration
+            -Wno-deprecated-non-prototype -Wno-incompatible-pointer-types
+            -Wno-int-conversion -Wno-ignored-attributes)
+        add_test(NAME wdsp_channel_close COMMAND test_wdsp_channel_close)
+    else()
+        message(STATUS "test_wdsp_channel_close skipped: run tools/build_wdsp_macos.sh")
+    endif()
 endif()
 
 # Meter face style indices (src/meter_styles.h): retired faces remap to the

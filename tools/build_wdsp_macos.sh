@@ -18,6 +18,9 @@
 # WDSP_EXPECT_VERSION.  The script never resets or deletes the checkout.  Only that commit carries a
 # complete "wdsp 2.11" tree (81 translation units, 542 exports).
 #
+# One file is changed, in a copy: channel.c, by third_party/wdsp_posix/channel-close.patch,
+# which says why.
+#
 # Environment:
 #   WDSP_ARCH            arm64 (default) | x86_64 | "arm64 x86_64" for a universal build
 #   WDSP_TAG             upstream WDSP version directory (default "wdsp 2.11")
@@ -30,6 +33,7 @@ set -euo pipefail
 
 readonly REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly SHIM_DIR="${REPO_ROOT}/third_party/wdsp_posix/include"
+readonly CLOSE_PATCH="${REPO_ROOT}/third_party/wdsp_posix/channel-close.patch"
 readonly WORK_DIR="${REPO_ROOT}/build/wdsp-macos"
 readonly SRC_DIR="${WORK_DIR}/OpenHPSDR-wdsp"
 
@@ -57,6 +61,7 @@ command -v git   >/dev/null || die "git not found"
 unset $(git rev-parse --local-env-vars) GIT_CEILING_DIRECTORIES
 
 [[ -d "${SHIM_DIR}" ]]      || die "POSIX shim missing at ${SHIM_DIR}"
+[[ -f "${CLOSE_PATCH}" ]]   || die "patch missing at ${CLOSE_PATCH}"
 
 # FFTW is WDSP's only external dependency.
 FFTW_PREFIX="$(brew --prefix fftw 2>/dev/null || true)"
@@ -105,6 +110,16 @@ OBJ_DIR="${WORK_DIR}/obj"
 rm -rf "${OBJ_DIR}"
 mkdir -p "${OBJ_DIR}" "${OUTPUT_DIR}"
 
+# The checkout stays as it is: the patch goes on a copy.  patch calls it a success when a
+# hunk fits only some lines away, and says so only with --verbose; here that is a failure.
+readonly CHANNEL_C="${OBJ_DIR}/channel.c"
+info "patching a copy of channel.c"
+cp "${WDSP_SRC}/channel.c" "${CHANNEL_C}"
+patch_log="$(/usr/bin/patch --verbose -f -N -F 0 "${CHANNEL_C}" "${CLOSE_PATCH}" 2>&1)" \
+    || die "${CLOSE_PATCH} does not apply: ${patch_log}"
+[[ ! "${patch_log}" =~ \(offset|fuzz ]] \
+    || die "${CLOSE_PATCH} was made for another channel.c: ${patch_log}"
+
 arch_flags=()
 for arch in ${WDSP_ARCH}; do
     arch_flags+=(-arch "${arch}")
@@ -143,6 +158,7 @@ info "compiling ${#sources[@]} translation units for [${WDSP_ARCH}]"
 compiled=0
 for source in "${sources[@]}"; do
     object="${OBJ_DIR}/$(basename "${source}" .c).o"
+    if [[ "${source}" == "${WDSP_SRC}/channel.c" ]]; then source="${CHANNEL_C}"; fi
     clang -c "${compile_flags[@]}" -o "${object}" "${source}"
     compiled=$((compiled + 1))
 done
