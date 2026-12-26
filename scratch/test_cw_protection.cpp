@@ -172,6 +172,12 @@ static void spin(int ms) {
     QElapsedTimer t; t.start();
     do { QCoreApplication::processEvents(QEventLoop::AllEvents, 5); } while (t.elapsed() < ms);
 }
+// Until that is so, but not later than `ms`.
+static bool within(int ms, const std::function<bool()> &is) {
+    QElapsedTimer t; t.start();
+    while (!is() && t.elapsed() < ms) spin(1);
+    return is();
+}
 
 // ---- The simulated radio --------------------------------------------------
 
@@ -223,6 +229,7 @@ struct Radio {
     std::deque<std::pair<int, int>> sent;   // forward and reverse, the last kErrMs
     bool rf = false;
     int rfSamples = 0;              // cycles with RF on
+    double rfMs = -1e9;             // the last of them
     int relayMoves = 0;             // cycles with tr_disable set
     double ms = 0, owedMs = 0, rfOnMs = 0, patternMs = 0;
     double hangMs = 0, downMs = -1e9;   // CW hang on the PTT line; when a key was last down
@@ -244,6 +251,7 @@ struct Radio {
     struct { bool run = true, pa = false, mox = false, cw = false; } told;
     double nextMs = 0;              // when the next datagram is due
     double moxOffMs = -1e9;         // the MOX bit went off
+    int moxOns = 0, moxOffs = 0;    // times it came, and went
     double keyRfMs = -1e9;          // a key at the radio was last on the air
     int keyRf = 0;                  // cycles with that, a full carrier
     int pins = -1;                  // the filter pins, as the radio was last told
@@ -270,8 +278,8 @@ struct Radio {
         for (int half = 0; half < 2; ++half) {
             const std::uint8_t *cc = payload + 512 * half + 3;
             const bool mox = cc[0] & 1;
-            if (told.mox && !mox) moxOffMs = ms;
-            if (!told.mox && mox) moxOnMs = ms;
+            if (told.mox && !mox) { moxOffMs = ms; ++moxOffs; }
+            if (!told.mox && mox) { moxOnMs = ms; ++moxOns; }
             told.mox = mox;
             const int address = (cc[0] >> 1) & 0x3f;
             if (address == 0x09) {
@@ -380,7 +388,7 @@ struct Radio {
             header(0x10 | bits, (late == Late::Rev ? sent.front() : sent.back()).second, 0);
             header(0x18 | bits, 0, 0);
         }
-        if (rf) ++rfSamples;
+        if (rf) { ++rfSamples; rfMs = ms; }
     }
     double cycleMs() const { return 4 * 19 * 1000.0 / (48000 << rateBitsOf(*stream).load()); }
     // The frames of the next `forMs`, all at once.  A frame carries 19 samples of
@@ -3765,6 +3773,114 @@ static void filterSettle(Rig &r, bool split) {
     CHECK(radio.told.pa);
 }
 
+// A press that is called off on its way.  Which of two cases it is, Lyra's own MOX bit says
+// as it is called off, and never the RF.  Not set yet: the radio never hears of MOX, and
+// there is no RF at all.  Set: the switching goes to its end, with MOX and the PA on, so a
+// key that is down has them too.  Then the radio hears of MOX once and of its end once, and
+// the RF is over in time.  And no key is ever on the air without MOX.
+static void filterMoxCalledOff(Rig &r, bool split) {
+    auto &st = r.st;
+    auto &radio = r.radio;
+    // What is left of the sequence once it is called off, 73 ms at most.  And for the way to
+    // the radio 27: a datagram (3 ms), a bunch of the radio's frames (5 ms) before and after,
+    // and timers a little late.  No more for a Mac that is busy: RF that lasts longer is a
+    // fault, whatever the cause.
+    const int leftMs = st.rfDelayMs() + st.spaceMoxDelayMs() + st.txStopDelayMs();
+    SAME(leftMs, 73);                                 // longer delays are a longer tail: not unnoticed
+    const double limitMs = leftMs + 27;
+    int seen[2][2][2] = {};                           // with a key down: MOX's bit, Tune, dash contact
+    double worst = 0, worstHere = 0;
+    for (const bool late : {false, true}) {           // in mox_delay, or in rf_delay
+        for (int i = 0; i < 20; ++i) {
+            r.mode(kUsb);
+            if (split) splitAt(r, k40, k20); else simplexAt(r, k40);
+            spin(300 + i);
+            // 5 ms after VFO A moved, or as the wait for that is about to end.
+            if (!split) {
+                st.setRx1FreqHz(k20);
+                spin(i < 12 ? 5 : 40 + 6 * (i - 12));
+            }
+            const bool held = !radio.told.pa && !paBit();         // and it isn't on its way
+            if (split) CHECK(held);
+            CHECK(!radio.told.mox && !radio.rf);
+            radio.aloneRf = 0;
+            const int rf = radio.rfSamples, ons = radio.moxOns, offs = radio.moxOffs;
+            const bool tune = i & 1, ring = i & 2;
+            press(r, tune ? Way::Tune : Way::Mox);
+            spin(1 + i % 10);
+            bool &key = ring ? radio.dash : radio.jack;
+            // Where nothing is held a key is on the air by itself, and that is as it should be.
+            const bool pressed = held && !lyra::wire::XmitBit;
+            key = pressed;
+            spin(1);
+            if (late) {
+                CHECK(within(500, [] { return lyra::wire::XmitBit != 0; }));
+                spin(8 * (i / 4));
+            }
+
+            const bool bit = lyra::wire::XmitBit != 0;
+            const bool onWay = !st.moxActive();       // or it was on the air: too late to count
+            const double from = radio.ms;
+            QElapsedTimer t; t.start();
+            st.requestMox(false);
+            st.setTuneEnabled(false);
+            // On one frequency the filter has settled by the time that MOX ends, and the key
+            // may go on without it.
+            if (bit && !split) key = false;
+            // Late timers bring the radio less of its time than went by, so both count, and here
+            // the turn in which the RF ended as well: a stall can be all of it.  For longer than
+            // it takes to find that a key is up (250 ms, and a 50 ms look).
+            double lastHere = 0;
+            while (radio.ms - from < 350 || t.elapsed() < 350) {
+                const bool was = radio.rf;
+                spin(1);
+                if (was || radio.rf) lastHere = double(t.elapsed());
+                if (t.elapsed() > 5000) break;
+            }
+            const double last = radio.rfSamples > rf ? std::max(0.0, radio.rfMs - from) : 0;
+            if (bit) {
+                SAME(radio.moxOns - ons, 1);
+                SAME(radio.moxOffs - offs, 1);
+                CHECK(radio.rfSamples == rf || radio.rfOnMs >= radio.moxOnMs);
+                CHECK(last <= limitMs && lastHere <= limitMs);
+                if (last > limitMs || lastHere > limitMs)
+                    std::printf("info: RF for %.0f ms of the radio's time, %.0f ms here, limit %.0f\n",
+                                last, lastHere, limitMs);
+            } else {
+                SAME(radio.moxOns - ons, 0);
+                SAME(radio.rfSamples - rf, 0);
+            }
+            CHECK(!radio.told.mox && !radio.rf);
+            if (pressed && (split || !bit)) CHECK(!radio.told.pa);
+            SAME(radio.aloneRf, 0);
+            if (pressed && onWay) ++seen[bit][tune][ring];
+            worst = std::max(worst, last);
+            worstHere = std::max(worstHere, lastHere);
+
+            key = false;
+            spin(700);
+            CHECK(!st.moxActive() && radio.told.pa == !split);   // no hold is left, or lost
+            SAME(radio.pins, split ? 0x44 : 0x48);
+            // Said where the key was pressed and kept off the air.  Under MOX it wasn't.
+            REFUSED(split && pressed && !bit ? kFilterText : "");
+            SAME(radio.moxOns - ons, bit ? 1 : 0);    // nor did it come later
+            SAME(radio.aloneRf, 0);
+        }
+    }
+    std::printf("info: called off, RF for up to %.0f ms of the radio's time, %.0f ms here, limit %.0f\n",
+                worst, worstHere, limitMs);
+    // Every run has both cases, with both ways to key and both contacts.
+    for (const int bit : {0, 1})
+        for (const int tune : {0, 1})
+            for (const int ring : {0, 1}) {
+                ++checks;
+                if (seen[bit][tune][ring] >= 3) continue;
+                ++failures;
+                std::printf("FAIL [%s] only %d with MOX's bit %d, %s, %s contact\n", caseName, seen[bit][tune][ring],
+                            bit, tune ? "Tune" : "MOX", ring ? "dash" : "tip");
+            }
+}
+
 // MOX moves the pins itself, and lifts a hold.  Not before its own bit goes out: a key
 // that closes until then would be on the air through a relay that is moving.
 static void filterMoxGap(Rig &r, bool split) {
@@ -3774,50 +3890,40 @@ static void filterMoxGap(Rig &r, bool split) {
     st.setOcAccessory(OcAccessory::N2adr);
     st.setCwHangDelayMs(0);
     const std::string name = caseName;
-    std::string in;
-    for (const bool cancel : {false, true}) {
-        in = name + (cancel ? ", cancelled" : "");
-        caseName = in.c_str();
-        int gaps = 0;
-        for (int i = 0; i < 28; ++i) {
-            r.mode(kUsb);
-            if (split) splitAt(r, k40, k20); else simplexAt(r, k40);
-            spin(300 + i);
-            // 5 ms after VFO A moved, or as the wait for that is about to end.
-            if (!split) {
-                st.setRx1FreqHz(k20);
-                spin(i < 8 ? 5 : 40 + 3 * (i - 8));
-            }
-            const bool held = !radio.told.pa && !paBit();         // and it isn't on its way
-            radio.aloneRf = 0;
-            press(r, i & 1 ? Way::Tune : Way::Mox);
-            spin(1 + i % 10);
-            bool &key = i & 2 ? radio.dash : radio.jack;
-            if (!radio.told.mox) { key = true; gaps += held; }
-            if (cancel) {
-                spin(1);
-                if (radio.told.mox) { key = false; letGo(r, Way::Mox); st.setTuneEnabled(false); spin(700); continue; }
-                st.requestMox(false);
-                st.setTuneEnabled(false);
-                if (held) SAME(radio.rfDuring(300), 0);
-                if (held) CHECK(!radio.told.mox && !radio.told.pa);
-            } else {
-                spin(100);
-                CHECK(st.moxActive() && radio.told.mox && radio.told.pa);
-                CHECK(radio.paOnMs <= radio.moxOnMs);
-            }
-            if (held) SAME(radio.aloneRf, 0);
-            key = false;
-            if (!cancel) spin(20);
-            letGo(r, Way::Mox);
-            st.setTuneEnabled(false);
-            spin(700);
-            CHECK(!st.moxActive() && radio.told.pa == !split);   // no hold is left, or lost
-            SAME(radio.pins, split ? 0x44 : 0x48);
-            REFUSED(split && cancel ? kFilterText : "");         // the key was pressed there
+    int gaps = 0;
+    for (int i = 0; i < 28; ++i) {
+        r.mode(kUsb);
+        if (split) splitAt(r, k40, k20); else simplexAt(r, k40);
+        spin(300 + i);
+        // 5 ms after VFO A moved, or as the wait for that is about to end.
+        if (!split) {
+            st.setRx1FreqHz(k20);
+            spin(i < 8 ? 5 : 40 + 3 * (i - 8));
         }
-        CHECK(gaps >= 12);
+        const bool held = !radio.told.pa && !paBit();         // and it isn't on its way
+        radio.aloneRf = 0;
+        press(r, i & 1 ? Way::Tune : Way::Mox);
+        spin(1 + i % 10);
+        bool &key = i & 2 ? radio.dash : radio.jack;
+        if (!radio.told.mox) { key = true; gaps += held; }
+        spin(100);
+        CHECK(st.moxActive() && radio.told.mox && radio.told.pa);
+        CHECK(radio.paOnMs <= radio.moxOnMs);
+        if (held) SAME(radio.aloneRf, 0);
+        key = false;
+        spin(20);
+        letGo(r, Way::Mox);
+        st.setTuneEnabled(false);
+        spin(700);
+        CHECK(!st.moxActive() && radio.told.pa == !split);   // no hold is left, or lost
+        SAME(radio.pins, split ? 0x44 : 0x48);
+        REFUSED("");
     }
+    CHECK(gaps >= 12);
+    const std::string in = name + ", cancelled";
+    caseName = in.c_str();
+    filterMoxCalledOff(r, split);
+    caseName = name.c_str();
 }
 
 // As fast as ever, and with the PA from the first RF.
