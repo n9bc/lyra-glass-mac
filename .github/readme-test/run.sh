@@ -100,17 +100,43 @@ clang++ -std=c++20 -O2 -Isrc -F$QT -I$QT/QtCore.framework/Headers .github/readme
     || echo "#### keyer_probe DID NOT COMPILE, status $?"
 probes before
 # A test may be tried again, but never in silence: whatever failed once is listed and flagged on the run's page.
+run_tests() {
+    ctest --test-dir build --repeat until-pass:4 --output-on-failure --no-tests=error -R "$1" > ~/round.log 2>&1 || RESULT=$?
+    cat ~/round.log >> ~/ctest.log
+    cat build/Testing/Temporary/LastTest.log >> ~/output.log     # what a skipped test said is only here
+}
+skipped_gaps() { sed -nE 's/.* - (cw_protection_gap_[a-z0-9_]+) \(Skipped\)$/\1/p' ~/round.log; }
 set +e
-ctest --test-dir build --repeat until-pass:4 --output-on-failure --no-tests=error \
-    -R '^(wx_metar|rx_spectrum_window|cw_protection_.*|cw_keyer_timing|tx_rules|tx_keying_limit|mcp_tx_guard|hover_listen|tune_drive_limits.*|first_control_frames)$' \
-    > ~/ctest.log 2>&1
-RESULT=$?
+RESULT=0
+run_tests '^(wx_metar|rx_spectrum_window|cw_protection_.*|cw_keyer_timing|tx_rules|tx_keying_limit|mcp_tx_guard|hover_listen|tune_drive_limits.*|first_control_frames)$'
+# ctest doesn't try a skipped test again. A gap test, skipped for a rare stall, gets three more rounds.
+for ROUND in 1 2 3; do
+    SKIPPED=$(skipped_gaps | paste -sd '|' -)
+    [[ -n "$SKIPPED" ]] || break
+    run_tests "^($SKIPPED)\$"
+done
 probes after
 set -e
 cat ~/ctest.log
 echo "#### failed at least once, with the number of failed tries:"
-sed -nE 's/.*Test +#[0-9]+: ([A-Za-z0-9_]+) .*\*\*\*.*/\1/p' ~/ctest.log | sort | uniq -c | while read -r TIMES NAME; do
-    echo "$NAME $TIMES"; echo "::warning::$NAME failed $TIMES of up to 4 tries"
+sed -nE '/\*\*\*Skipped /d; s/.*Test +#[0-9]+: ([A-Za-z0-9_]+) .*\*\*\*.*/\1/p' ~/ctest.log | sort | uniq -c | while read -r TIMES NAME; do
+    echo "$NAME $TIMES"; echo "::warning::$NAME failed $TIMES time(s)"
+done
+# Neither passed nor failed, though ctest counts it as passed.
+echo "#### not measured on this machine:"
+awk '/Test +#[0-9]+: / {
+         sub(/.*#[0-9]+: /, "")
+         if (/\*\*\*Skipped /) { times[$1]++; last[$1] = "never passed" }
+         else last[$1] = / Passed / ? "then passed" : "then failed"
+     }
+     END { for (name in times) print name, "not measurable " times[name] " time(s), " last[name] }' ~/ctest.log |
+    while read -r NAME HOW; do echo "$NAME $HOW"; echo "::warning::$NAME: $HOW"; done
+sed -nE '/^(not measurable here:|LATE |info: edge )/p' ~/output.log
+echo "#### gap tests that never passed, which fails the job:"
+for NAME in $(skipped_gaps); do
+    HOW="never passed in $(grep -cE "Test +#[0-9]+: $NAME " ~/ctest.log) tries: a stall is rare, so this may be a real fault"
+    echo "$NAME $HOW"; echo "::error::$NAME $HOW"
+    RESULT=1
 done
 # The Swift tests run even when ctest failed. Either failure fails the job.
 cd Observatory
@@ -120,4 +146,4 @@ echo "#### ctest status $RESULT, swift test status $SWIFT"
 [[ $RESULT == 0 && $SWIFT == 0 ]]
 T
 fresh_shell "$HOME/tests.zsh"
-say "Everything passed"; df -h "$HOME" | tail -1; du -sh "$HOME/lyra-glass-mac" /opt/homebrew
+say "Nothing failed"; df -h "$HOME" | tail -1; du -sh "$HOME/lyra-glass-mac" /opt/homebrew
