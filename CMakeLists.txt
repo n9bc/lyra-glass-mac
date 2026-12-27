@@ -2375,6 +2375,23 @@ if(APPLE)
     target_include_directories(test_aamix_close PRIVATE src)
     target_compile_options(test_aamix_close PRIVATE -fdeclspec)
     add_test(NAME aamix_close COMMAND test_aamix_close)
+
+    # Closing a ring buffer must wait for its thread to end and for a producer inside it.
+    # Build + run:  cmake --build build --target test_ob_cm_buffs_close && ctest --test-dir build -R '^ob_cm_buffs_close$'
+    add_executable(test_ob_cm_buffs_close EXCLUDE_FROM_ALL
+        scratch/test_ob_cm_buffs_close.cpp
+        src/wire/ObBuffs.cpp
+        src/wire/CmBuffs.cpp
+        src/wire/CMaster.cpp
+        src/wire/cmsetup.cpp
+        src/wire/ILV.cpp
+        src/wire/TxGain.cpp
+        src/wire/AAMix.cpp
+        src/wire/cmcomm.cpp
+    )
+    target_include_directories(test_ob_cm_buffs_close PRIVATE src)
+    target_compile_options(test_ob_cm_buffs_close PRIVATE -fdeclspec)
+    add_test(NAME ob_cm_buffs_close COMMAND test_ob_cm_buffs_close)
 endif()
 
 # LyraDSP test harness (ctest label `lyradsp`).

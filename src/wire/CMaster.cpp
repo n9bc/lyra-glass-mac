@@ -352,8 +352,8 @@ void create_cmaster()
 	// alloc_analyzer(1, 0, 16384);
 }
 
-// Reference cmaster.c:322-337 (verbatim; DEFERRED lines carried
-// in place as reference text):
+// Reference cmaster.c:322-337 (verbatim but for the order at the end;
+// DEFERRED lines carried in place as reference text):
 
 void destroy_cmaster()
 {
@@ -375,8 +375,8 @@ void destroy_cmaster()
 	destroy_rcvr();
 	for (i = 0; i < pcm->cmSTREAM; i++)
 	{
-		DeleteCriticalSection (&pcm->update[i]);
 		destroy_cmbuffs (i);
+		DeleteCriticalSection (&pcm->update[i]);		// Lyra deviation (documented): after the CM thread, which enters it
 		_aligned_free (pcm->in[i]);
 	}
 }

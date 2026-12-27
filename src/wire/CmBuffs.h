@@ -3,7 +3,7 @@
 // Ported from: openHPSDR Thetis (MI0BOT fork)
 // Upstream: https://github.com/mi0bot/OpenHPSDR-Thetis
 // Upstream mainline: https://github.com/ramdor/Thetis
-// Source file: ChannelMaster/cmbuffs.h (whole file, verbatim)
+// Source file: ChannelMaster/cmbuffs.h (whole file, verbatim but for `threadsup`)
 // Source version: 2.10.3.13 (MI0BOT HL2 fork)
 // Original copyright: (C) 2014 Warren Pratt, NR0V
 // License: GNU General Public License v2 or later
@@ -65,6 +65,7 @@ typedef struct _cmb
 	HANDLE Sem_BuffReady;						// count = number of output-sized buffers queued for processing
 	CRITICAL_SECTION csOUT;						// used to block output while parameters are updated or buffers flushed
 	CRITICAL_SECTION csIN;						// used to block input while parameters are updated or buffers flushed
+	volatile long threadsup;					// Lyra deviation (documented): number of CM threads that may still use this
 } cmb, *CMB;
 
 // Reference cmbuffs.h:53-66 (verbatim):
