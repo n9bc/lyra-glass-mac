@@ -1285,7 +1285,7 @@ void HL2Stream::open(const QString &ip) {
         setTwoToneEnabled(false);
     if (noiseEnabled_.load(std::memory_order_relaxed))
         setNoiseEnabled(false);
-    tuneEnabled_.store(false, std::memory_order_relaxed);
+    endTuneTone_();
     twoToneEnabled_.store(false, std::memory_order_relaxed);
     noiseEnabled_.store(false, std::memory_order_relaxed);
     requestedMox_  = false;
@@ -1758,7 +1758,7 @@ void HL2Stream::close() {
         setTwoToneEnabled(false);
     if (noiseEnabled_.load(std::memory_order_relaxed))
         setNoiseEnabled(false);
-    tuneEnabled_.store(false, std::memory_order_relaxed);
+    endTuneTone_();
     twoToneEnabled_.store(false, std::memory_order_relaxed);
     noiseEnabled_.store(false, std::memory_order_relaxed);
     requestedMox_  = false;
@@ -5242,6 +5242,19 @@ void HL2Stream::tellRefused_() {
     if (text == keyRefusedText_) return;
     keyRefusedText_ = text;
     emit keyRefusedTextChanged(keyRefusedText_);
+}
+
+// Not setTuneEnabled(false), which looks at what is on the air and can stop it: open() and
+// close() are in the middle of clearing that.  The flag alone would leave the generator
+// running, and the next voice over would send its tone.
+void HL2Stream::endTuneTone_() {
+    if (!tuneEnabled_.exchange(false, std::memory_order_relaxed)) return;
+    std::function<void(bool)> fwd;
+    {
+        std::lock_guard<std::mutex> lk(txControlMtx_);
+        fwd = txControl_.setTune;
+    }
+    if (fwd) fwd(false);
 }
 
 void HL2Stream::disarmTestSignals_() {

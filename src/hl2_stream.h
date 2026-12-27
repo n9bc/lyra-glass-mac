@@ -2323,6 +2323,7 @@ private:
     void syncKeyBlock_();              // after anything the gate looks at changed
     void tellRefused_();               // keyRefusedText(), from what was refused
     void disarmTestSignals_();         // Tune, 2-Tone and noise
+    void endTuneTone_();               // the flag and the tone, for open() and close()
     void stopForLock_();               // unkey now, and drop what waits to key
     // CW, which leaves the filter pins on VFO A's receive row, would go out through the
     // wrong low-pass filter.  MOX moves them itself, on Protocol 2 for CW as well.
