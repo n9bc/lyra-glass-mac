@@ -146,6 +146,7 @@ Transmit is still being worked on, CW most of all. **Try it into a dummy load fi
 - **Lyra can't stop the radio if the program crashes or the connection drops.** The radio then has to stop by itself. How long that takes has not been measured.
 - **SWR protection takes about a third of a second to act**, and sometimes longer.
 - **A key or foot switch that is already down can transmit** when Lyra connects again with TX on.
+- **Wait a second after Tune before you key** from a foot switch or another program. If something keys within about 28 ms of Tune going off, a steady Tune carrier can go out in place of that one transmission. A program on TCI that sends both commands back to back is the likeliest cause. Letting go of the key, MOX or Space ends it, and so does the transmit time limit, but that is 10 minutes unless you change it.
 
 The help lists the [other known transmit faults](docs/help/LYRA_GLASS.md#known-transmit-faults).
 
