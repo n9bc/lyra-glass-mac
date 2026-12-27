@@ -93,9 +93,12 @@ void TimeSync::onReadyRead() {
     const double t4 = nowUnix();
     const double t2 = readNtpTs(buf, 32);   // server receive timestamp
     const double t3 = readNtpTs(buf, 40);   // server transmit timestamp
-    // Standard NTP offset.
-    const double offset = ((t2 - t1_) + (t3 - t4)) / 2.0;
-    finishOk(offset);
+    finishOk(pcAheadSec(t1_, t2, t3, t4));
+}
+
+double TimeSync::pcAheadSec(double t1, double t2, double t3, double t4) {
+    // NTP's offset is the server's time minus the PC's.
+    return -((t2 - t1) + (t3 - t4)) / 2.0;
 }
 
 void TimeSync::finishOk(double offsetSec) {

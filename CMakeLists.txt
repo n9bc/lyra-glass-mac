@@ -1977,6 +1977,19 @@ if(APPLE)
     add_test(NAME tune_drive_limits_fold COMMAND test_tune_drive_limits fold)
     add_test(NAME tune_drive_limits_fold_capped COMMAND test_tune_drive_limits fold-capped)
 
+    # Which way the PC clock is off, and the highest rated power of the power meter.
+    #   ctest --test-dir build -R '^clock_and_power$'
+    add_executable(test_clock_and_power EXCLUDE_FROM_ALL
+        scratch/test_clock_and_power.cpp
+        "$<FILTER:$<TARGET_OBJECTS:lyra>,EXCLUDE,/src/main\\.cpp\\.o$>")
+    add_dependencies(test_clock_and_power lyra)
+    target_include_directories(test_clock_and_power PRIVATE src)
+    target_compile_options(test_clock_and_power PRIVATE -fdeclspec)
+    target_compile_definitions(test_clock_and_power PRIVATE ${_band_defs})
+    target_link_libraries(test_clock_and_power PRIVATE ${_band_libs})
+    set_target_properties(test_clock_and_power PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    add_test(NAME clock_and_power COMMAND test_clock_and_power)
+
     # In CW the radio keys itself; SWR protection and the time limit hold there
     # too, and TX off, Inhibit and the other locks against the KEY jack, the foot
     # switch and text.  Built the same way.

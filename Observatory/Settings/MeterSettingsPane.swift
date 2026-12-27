@@ -107,7 +107,7 @@ struct MeterSettingsPane: View {
             SettingsRow("PWR rated max",
                         help: "Where the PWR meter's red zone starts. The scale runs to twice this value.") {
                 SettingsNumberField("PWR rated max", value: store.pageDouble("meter:pwrRatedMaxW", 5),
-                                    range: 0.5...200, step: 0.5, decimals: 1, suffix: "W")
+                                    range: 0.5...1500, step: 0.5, decimals: 1, suffix: "W")
             }
             if faces {
                 SettingsRow("TX secondary readout",
