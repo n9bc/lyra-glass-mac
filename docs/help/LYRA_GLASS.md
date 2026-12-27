@@ -38,15 +38,15 @@ Closing the Lyra window quits the program, popped-out cards included. Minimize i
 
 ## Layouts and colors
 
-A layout remembers which cards are open, where they are and how big. Find yours in **View**, under **Layouts**, grouped by Sideband, CW and Contesting. The first nine have the keys Option-Command-1 to 9.
+A layout remembers which cards are open, where they are and how big. There are none until you save one. Find yours in **View**, under **Layouts**. The first nine have the keys Option-Command-1 to 9.
 
 - **Save These Cards as a Layout**: keeps the cards as they are now. Use the same name to replace one.
 - **Also set the radio when I load it**: the layout then sets the mode, filter and noise reduction too. It never changes your frequency, your drive or the TX switch.
 - **Undo the Last Layout Change**: puts back the cards you had before you loaded a layout.
 - **Delete a Layout**: the cards on screen stay as they are.
-- **Spots and map layers** belong to the layout too. CW layouts show the CW stations the Reverse Beacon Network (RBN) hears on your band; the others show your usual spots. If you change it by hand, it stays that way until you load another layout.
+- **Spots and map layers** belong to the layout too. A layout brings back the ones that were showing when you saved it. If you change them by hand, they stay that way until you load another layout.
 
-Some layouts bring their own colors and background picture. To pick the colors yourself, use **View**, **Color Scheme**.
+To pick the colors, use **View**, **Color Scheme**.
 
 ## Tuning and the spectrum
 
@@ -79,7 +79,7 @@ Turn on **Listen**, under the waterfall, then rest the pointer on a signal in th
 
 Turn on **RX2** to hear VFO B as well.
 
-- **Choose a VFO**: click its frequency on the Frequency card or the VFO B card. The arrow keys, band buttons and mode buttons then work on that one, shown in the accent color.
+- **Choose a VFO**: click its frequency on the Frequency card or the Second Receiver card. The arrow keys, band buttons and mode buttons then work on that one, shown in the accent color.
 - **On a spectrum**, clicks, drags and the wheel always tune its own VFO: A on Spectrum, B on Second Spectrum. Option-click the main spectrum to put VFO B there.
 - **Filter 2** sets how wide you hear VFO B.
 - **With Split on you transmit on B**, so moving B moves your transmit frequency.
@@ -114,21 +114,27 @@ Click a button on the **DSP** card to switch it on or off. Right-click it for it
 
 Lyra Glass always starts with TX off, and nothing Lyra controls can transmit until you click **TX off** on the Transmit card to turn it on. That includes the foot switch and the KEY jack on the radio. If one is down when you turn TX on, let go and press it again. Some radios always report the key as pressed. On those, a key held down on the plug's ring contact transmits as soon as TX comes on, so let go of it first.
 
+To use a foot switch or a hand microphone's button, first turn on **Hardware PTT input** in **Settings**, on the **Transmit Safety** page.
+
+- **PA**, on the Transmit Meters card, switches the radio's own amplifier. It is off until you turn it on, and an HL2 sends almost nothing without it.
 - **MOX** transmits until you press it again.
 - **TUNE** sends a steady carrier. Use it on LSB or USB: on CW an HL2 makes no power with it.
 - **2-TONE** sends a test signal.
 - **Voice** picks one of your saved voices, with its microphone, EQ and compression settings.
-- **Drive** and **Tune** set the power for each. With **Drive** at 0% an HL2 sends no CW, from the KEY jack either: raise it first.
+- **Drive** sets the power, for TUNE too. Lyra remembers it for each band, and it starts at 0% on a band you haven't used before. With **Drive** at 0% an HL2 sends no CW, from the KEY jack either: raise it first.
+- **Tune** sets the power of TUNE only after you open **Settings**, **Microphone and Drive**, and set **TUN transmits at** to **Use Tune slider**.
 - **Microphone**: click **Mic** on the Levels card to choose one.
 - **An amber frequency** on the Transmit card means you would transmit outside the band. On the small strip, MOX has an amber edge instead.
-- **TX Meters** also shows the radio's supply voltage and what its amplifier draws. A dash means the radio did not report it.
+- **Transmit Meters** also shows the radio's supply voltage and what its amplifier draws. A dash means the radio did not report it.
 - **S-Meter**: choose its face in **Settings**, on the **Meters** page. With any face but Lyra Glass, it shows the transmit reading you picked while you transmit.
 
-The transmit time limit is in **Settings**, on the **Transmit Safety** page.
+Lyra stops a transmission after 10 minutes. You can change that to between 1 and 20 minutes, or turn it off, in **Settings**, on the **Transmit Safety** page.
+
+On 11 meters Lyra Glass only receives.
 
 ### When it won't transmit
 
-When the radio refuses to transmit, or stops while it sends, a message says why and what to do. It shows on the Transmit and TX Meters cards. The Keyer card shows it for a few seconds after you press a button. The CW Console, Voice Keyer, PureSignal and Contest Entry cards show it too. CW text the radio refused stays in the CW Console's box, so you can send it again. If no open card has room for it, it shows in the title bar. On the small strip, MOX gets a red edge. Rest the pointer on it to read why.
+When the radio refuses to transmit, or stops while it sends, a message says why and what to do. It shows on the Transmit and Transmit Meters cards. The Keyer card shows it for a few seconds after you press a button. The CW Console, Voice Keyer, PureSignal and Contest Entry cards show it too. CW text the radio refused stays in the CW Console's box, so you can send it again. If no open card has room for it, it shows in the title bar. On the small strip, MOX gets a red edge. Rest the pointer on it to read why.
 
 When TX is off, TX Inhibit is on or the band is receive only, the message goes after a few seconds and comes back at the next press. The Transmit card keeps showing TX Inhibit. A held key, a high SWR and a CW stop stay until they are over.
 
@@ -148,8 +154,9 @@ These are not fixed yet. Try transmitting into a dummy load first, and stay at t
 - **CW marks** from the CW Console are 16 to 20 ms too long at 21 and 30 words per minute, the speeds measured, and the gaps are too short by about as much. At 30 words per minute the gaps are only half as long as they should be. Only the first dit or dah of a message comes out short.
 - **Band edges**: Lyra warns you, but it doesn't stop you from transmitting outside the band.
 - **A crash or a lost connection**: Lyra can't stop the radio then. The radio has to stop by itself, and how long that takes has not been measured.
-- **SWR protection** needs about a third of a second to act, and sometimes longer.
+- **SWR protection** needs about a third of a second to act, and sometimes longer. It ignores power below about 1 watt.
 - **A key or foot switch that is already down** when Lyra connects can transmit if TX is on. Turn TX off before you connect again.
+- **After TUNE**, wait a second before you key from a foot switch or another program. If something keys within about 28 ms of TUNE going off, a steady carrier can go out in place of that one transmission. Letting go of the key, MOX or Space ends it, and so does the transmit time limit.
 - **TUNE with Drive at 0%**: a key that closes while TUNE is on can transmit.
 - **Changing mode** doesn't end a voice transmission. Press MOX first.
 - **Changing the pitch or a transverter's settings while you transmit** next to a transverter's edge can bring the radio's amplifier back on. Stop first.
@@ -172,7 +179,7 @@ While an AI agent has the radio on the air, a red warning stays above every wind
 ## CW
 
 - **CW Decoder** reads the signal you are tuned to, and starts when its card opens. Double-click a call to use it in the CW Console.
-- **CW Skim** reads every CW signal the receiver covers and lists the calls it hears.
+- **CW Skim** reads the CW signals the receiver covers in the CW part of the US band plan, and lists the calls it hears. Turn it on with the switch on its card.
 - **CW Skim speed**: the menu at the top right of its Live tab. **Same as Spectrum** keeps pace with the main waterfall. Choose **Fastest** to see single dits and dashes at slower sending speeds.
 - **CW Skim picture**: a strong station is drawn narrow, and weaker ones beside it stay visible. One very close to a very strong station can still be partly covered. Wide streaks around a station are key clicks it is really sending.
 - **CW Console** sends your messages. It can only send while TX is on.
@@ -186,7 +193,7 @@ Keep more than one set of CW messages, for contests and everyday contacts. The m
 - **The Keyer card and F1 to F12** always send from the set in use.
 - **Your tokens, serial number and contact** are shared by every set.
 - **You can't change sets while CW is being sent**, and changing sets turns Repeat off.
-- **The CWT set**: click **Edit** and fill in {ME} with your name, and {CWOPS} with your member number, your state, or CWA.
+- **The CWT set**: choose **New**, then **CWT**, in the set menu. Then fill in {ME} with your name, and {CWOPS} with your member number, your state, or CWA.
 - **A blank or unknown token**, or a { or } left over, stops the message from going out, and the card says why.
 - **Tokens also work in the free-hand line.** With Auto on, a token goes out once you type its closing brace.
 - **{LOG}** logs the contact only if the message could be sent.
@@ -261,11 +268,11 @@ The reports come from PSK Reporter, at most once every five minutes. Most of the
 
 - **Scroll** to zoom in and out.
 - **Layers**: day and night, gray line, lightning, aurora, worked grids, grid lines, spots, RBN spots, POTA, PSK hears me, RBN hears me and antenna.
-- **RBN spots** shows the CW stations RBN hears on your band in place of the radio's own spots, on the map and the spectrum. Switch it off and the radio's own spots come back. If RBN is off in Settings, a note says so.
+- **RBN spots** shows the CW stations the Reverse Beacon Network (RBN) hears on your band in place of the radio's own spots, on the map and the spectrum. Switch it off and the radio's own spots come back. If RBN is off in Settings, a note says so.
 - **PSK hears me** and **RBN hears me** show who heard you, so they are empty until you transmit.
 - **Click a spot** to see how its place is known. Without a grid it can be only the middle of the call area or the country.
 - **While Antenna is on, a click on the map turns your antenna to that place.** Turn that layer off to click without moving it.
-- **Stop**, on the Station Devices card, stops the antenna where it is.
+- **Stop**, on the Rotor and Satellites card, stops the antenna where it is. It is on the map too while the antenna turns.
 
 ### Finding stations
 
@@ -296,7 +303,7 @@ These keys work when you are not typing in a box.
 
 - **Left and Right**: tune 1 kHz.
 - **Up and Down**: tune 10 Hz.
-- **Space**: transmit while you hold it, if you have allowed it on the Transmit Safety page of Settings.
+- **Space**: transmit while you hold it. TX must be on. To stop Space from transmitting, turn off **Space bar keys PTT** in **Settings**, on the **Transmit Safety** page.
 - **F1 to F12**: send a keyer message. TX must be on. In a box of Contest Entry, F1 to F6 send the contest messages.
 - **R**: hear the last 15 seconds again.
 
@@ -325,7 +332,7 @@ Click **What's wrong?** in the title bar, or pick it in the Help menu. Then pick
 
 - **This is stopping it**, or **This is causing it**, comes first. Start there.
 - **Worth checking** lists settings that can cause the problem, but may be just as you want them.
-- **Check these yourself** lists what Lyra can't see, such as the antenna, the speaker and the amplifier.
+- **Check these yourself** shows when Lyra finds nothing that is surely the cause. It lists what Lyra can't see, such as the antenna, the speaker and the amplifier.
 - A button under a cause shows the card, or opens the page of Settings, where you can change it. A cause goes away soon after you put it right.
 
 ### Other help

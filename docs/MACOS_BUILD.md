@@ -31,7 +31,7 @@ it is the exact commit Lyra expects, and builds `build/_native/libwdsp.dylib`.
 Set `WDSP_UPSTREAM` to another clone's URL or path to fetch it from there.
 
 Run the script again whenever `third_party/wdsp_posix/` changes, because
-those files go into the library.
+those files go into the library. Then build the app again, as in step 3.
 
 ## 3. Build the app
 
@@ -43,7 +43,8 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_PREFIX_PA
 cmake --build build --target lyra_glass -j8
 ```
 
-The result is `build/Lyra Glass.app`.
+The result is `build/Lyra Glass.app`. The build also makes `lyra.app` in the same
+folder. You don't need it.
 
 ### The Deep CW model
 

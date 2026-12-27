@@ -1,6 +1,6 @@
 # Lyra Glass
 
-Lyra Glass ("Lyra" for short) is a software-defined radio console for the Hermes-Lite 2. This glossary covers its MCP server (how an outside agent reads, controls and keys the radio, and how the operator decides what that agent may do) CW Skim (how Lyra finds and names the CW stations on the band by itself), how the console shows spots and its top bar, and spurs (the steady carriers made in the shack, and how Lyra cancels them).
+Lyra Glass ("Lyra" for short) is a software-defined radio console for the Hermes-Lite 2. This glossary covers its MCP server (how an outside agent reads, controls and keys the radio, and how the operator decides what that agent may do), CW Skim (how Lyra finds and names the CW stations on the band by itself), and how the console shows spots.
 
 ## Language
 
@@ -112,30 +112,6 @@ _Avoid_: Verified call, good call, SCP call
 
 ### Console and spots
 
-**Top bar**:
-The strip across the top of the console: power and radio, profile, TX DSP, tools, apps, MCP badge, recorder, clocks and Settings.
-_Avoid_: Top panels, header, toolbar
-
-**Top bar layout**:
-The operator's choice of which chips the top bar shows, set chip by chip in Settings, Visuals. It belongs to the Mac, not to a profile.
-_Avoid_: Toolbar config, bar preset
-
-**Panel**:
-A tool's own window or dock, such as the Speech panel or the CW Skim panel, opened from the top bar.
-_Avoid_: Top panel (that is the top bar)
-
-**Console section**:
-One block of the console window: Main VFO, Sub VFO, the VFO centre column, a column section such as Band, Filter or AGC, the display, or the transmit deck. The top bar and status bar are not sections.
-_Avoid_: Card, tile, widget
-
-**Floating section**:
-A console section the operator has floated out of the console into its own widget-style window, to sit anywhere on the Mac desktop. Docking it puts it back in its place in the console.
-_Avoid_: Widget (Apple's desktop widgets are something else), pop-out, Panel (that is a tool's window)
-
-**Desktop layout**:
-Where every floating section and open panel sits, and which panels are open, restored when Lyra starts. It belongs to the Mac, not to a profile.
-_Avoid_: Arrangement, workspace, window layout
-
 **Spot label**:
 The chip drawn on the spectrum at a spot's frequency: a cluster spot, a skim spot, the operator's own spot, or a landmark.
 _Avoid_: Spot chip, marker, tag
@@ -153,11 +129,11 @@ The "+N" that stands in for spot labels the staircase has no room for; hovering 
 _Avoid_: More badge, hidden spots
 
 **SDRLogger+**:
-The operator's logger, linked to Lyra over TCI. It is the only judge of what has been worked.
+A separate logger that can be linked to Lyra over TCI. Lyra Glass also has a logbook of its own.
 _Avoid_: SDRLoggerPlus, the logger, the log app
 
 **Worked spot**:
-A spot whose station SDRLogger+ says is already worked: a dupe while a contest is running, otherwise worked on this band. It is drawn dimmed and stays clickable.
+A spot whose station is already worked, as the logbook or a linked SDRLogger+ says: a dupe while a contest is running, otherwise worked on this band. It is drawn dimmed and stays clickable.
 _Avoid_: Logged spot, old spot
 
 **Dupe**:
@@ -174,36 +150,6 @@ _Avoid_: Composition root, app controller
 The declared list of stop steps the engine host runs when Lyra quits; a step runs only if its start ran.
 _Avoid_: Teardown handlers, shutdown sequence
 
-### Spurs
-
-**Spur**:
-An unwanted steady carrier made near the radio (by the radio, the Mac, a power supply or other gear in the shack), not a signal on the air. A spur is still there with the antenna swapped for a dummy load.
-_Avoid_: Birdie, DC spike, noise, interference, oscillation
-
-**Spur comb**:
-A family of spurs from one source, evenly spaced across the band, which all move together when the source drifts.
-_Avoid_: Harmonics, spur family, spur train
-
-**Suggested spur**:
-A spur or spur comb Lyra found by itself and is offering to the operator. Lyra does nothing to it until the operator confirms it.
-_Avoid_: Candidate, detected spur
-
-**Confirmed spur**:
-A spur or spur comb the operator has confirmed. Lyra follows it as it drifts and cancels it, until the operator forgets it.
-_Avoid_: Known spur, saved spur, active spur
-
-**Spur cancelling**:
-Taking a confirmed spur out of what the radio receives while keeping a signal underneath it readable: a steady spur is subtracted, and a wobbling spur comb tooth gets a steered notch.
-_Avoid_: Nulling, spur removal, spur notching
-
-**Notch**:
-Cutting out everything in a band of frequencies the operator chose, whatever is in it. It is not spur cancelling.
-_Avoid_: Notch filter (when spur cancelling is meant)
-
-**Steered notch**:
-A narrow notch on one tooth of a spur comb that moves to wherever the comb's other teeth say that tooth is right now, so it follows the wobble. It is part of spur cancelling; the operator never places it.
-_Avoid_: Tracking notch, moving notch, auto-notch
-
 ## Relationships
 
 - An **Operator** runs one **MCP server**; any number of **MCP clients** may call it.
@@ -219,18 +165,8 @@ _Avoid_: Tracking notch, moving notch, auto-notch
 - A **Skim spot** lasts 10 minutes after CW Skim last heard it. While it is heard it shows the skim color, even if a cluster spot names the same call.
 - A **Spot label** for a cluster or skim spot shows its station's country flag left of the call; a call Lyra cannot place gets none. Own spots and **Landmarks** carry no flag.
 - A **Spot label** takes the highest step of the **Staircase** where it fits. When no step has room, **Worked spots** give way first, then the oldest spots, to the **Overflow count**.
-- Every chip can be hidden from the **Top bar layout** except power, and the MCP badge while an MCP client holds a **Key-down**. A hidden tool chip stays reachable from the Tools menu.
 - The operator sets the most **Spot labels** shown at once; past that, **Worked spots** and then the oldest go to the **Overflow count**.
-- Only **SDRLogger+** decides whether a spot is a **Worked spot**; Lyra keeps no log of its own for this.
-- Lyra cancels only **Confirmed spurs**; a **Suggested spur** is never cancelled until the operator confirms it.
-- A **Console section** is either docked in the console or a **Floating section**, never both. While it floats, the rest of its column closes up; docked again, it returns to its own place.
-- Loading a profile never changes the **Desktop layout**.
-- Minimising the console leaves every **Floating section** on the desktop; hiding Lyra hides them all.
-- The console's keys (F1 to F12, tuning, MOX) work the same while a **Floating section** is the front window.
-- A **Floating section** whose saved screen is gone at startup moves to the nearest screen still connected; it stays floating.
-- A **Confirmed spur** stays confirmed across restarts and belongs to the station, not to a profile.
-- **Spur cancelling** happens before everything else that listens, so the audio, the panadapter, the waterfall and **CW Skim** all receive the signal with the spur already gone.
-- A signal that keys on and off, such as a CW station, is never a **Suggested spur**.
+- A spot is a **Worked spot** when Lyra's own logbook, or a linked **SDRLogger+**, says so.
 
 ## Example dialogue
 
@@ -248,7 +184,4 @@ _Avoid_: Tracking notch, moving notch, auto-notch
 - "Settings" was used for two things: the **MCP settings** (the switches, limits and token that decide what MCP clients may do) and the radio's own settings that Control tools change (frequency, mode, DSP and so on). Say "MCP settings" for the first and "radio settings" for the second.
 - "Disabled" was used both for a **Turned-off tool** and for a group whose **Group switch** is off. A turned-off tool is about its own **Tool switch**; say "Allow control is off" or "Allow transmit is off" for the group.
 - "Skimmer" was used for CW Skim, for the RBN network and for another program called CW Skimmer. Say **CW Skim** for Lyra's own.
-- "Top panels" was used for the **Top bar**. The tool windows it opens are **Panels**.
-- "Widget" was used for **Floating sections**. Apple's desktop widgets are refreshed snapshots that cannot tune or meter, so Lyra does not use them for this; say **Floating section**.
 - "Worked" means a **Dupe** while a contest is running, and worked on this band otherwise.
-- "DC spike" was used for spurs. A DC spike sits at the tuned frequency and moves with the dial; the spikes on Lyra's spectrum stay at their own frequencies on a dummy load, so they are **Spurs**.

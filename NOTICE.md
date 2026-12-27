@@ -18,8 +18,9 @@ projects.
 **Lyra Glass** is a modified version of Lyra, made for macOS by
 Brent Crier (N9BC) since September 2026 and distributed under the
 same license.  It is not one of Rick Langford's own releases.
-Lyra's original copyright and license notices still apply.  This repository is one snapshot of the modified source, taken
-in December 2026; Lyra's own history is in the upstream repository
+Lyra's original copyright and license notices still apply.  This repository started as a snapshot of the modified source,
+taken in December 2026, and later changes are in its own history.
+Lyra's own history is in the upstream repository
 above.
 
 ---
@@ -44,8 +45,7 @@ itself is not included in this repository.
 
 Source-level WDSP ports (where Lyra-cpp incorporates WDSP source
 directly rather than calling the library — e.g. parts of the
-captured-profile noise reduction, the eventual PureSignal calcc.c
-and iqc.c port for v0.3) carry per-file attribution comments
+captured-profile noise reduction) carry per-file attribution comments
 naming the original WDSP source file and Warren Pratt's copyright.
 
 ---
@@ -135,7 +135,8 @@ ChannelMaster orchestration layer.
 
 - **Original copyright:** (C) 2014-present various contributors
   (see per-file headers in upstream source for specifics).
-- **License:** GNU General Public License v3 or later.
+- **License:** GNU General Public License v2 or later, used here
+  under v3.
 
 ### Usage in Lyra-cpp
 
@@ -147,14 +148,14 @@ as each becomes needed).
 
 Each ported file carries:
 
-- The original copyright and GPL v3+ license header
+- The original copyright and GPL license header
 - A "Ported from: openHPSDR Thetis (MI0BOT fork) [version] /
   [source file]" provenance comment
 - A list of the C → C++23 mechanical idiom translations applied
   (Win32 CRITICAL_SECTION → std::mutex, C function pointers →
   std::function, malloc/calloc → std::vector/RAII, etc.)
-- `[Lyra-native]` markers identifying any additions that are
-  not part of the reference port
+- Comments saying "Lyra-native" at additions that are not part of
+  the reference port
 
 ### Why we port instead of writing from scratch
 
@@ -195,8 +196,7 @@ but **are not source-incorporated**:
 - **SparkSDR** (Mike Burnham W7DDG) — historical reference
   only; no code in Lyra-cpp.
 - **pihpsdr** (John Melton G0ORX) — used as cross-reference
-  for HL2 protocol verification (see `CLAUDE.md §15.26` for
-  the cross-reference investigation trail).  No code in
+  for HL2 protocol verification only.  No code in
   Lyra-cpp.  https://github.com/dl1ycf/pihpsdr
 - **Quisk** — cross-referenced for HL2 C&C register decoding
   verification.  No code in Lyra-cpp.
@@ -219,26 +219,25 @@ code provided that:
 1. **Original copyright and license notices are preserved.**
    Lyra-cpp preserves these in every ported file's header.
 2. **Modifications are documented.** Each ported file lists
-   the C → C++23 idiom translations applied, plus any
-   `[Lyra-native]` additions, in the file header.
+   the C → C++23 idiom translations applied in its header, and
+   comments mark Lyra-native additions.
 3. **The derivative work is distributed under GPL v3+.**
    Lyra-cpp is GPL v3+.
 4. **Complete source code is provided to recipients.**
-   Lyra-cpp's complete source is at
-   https://github.com/N8SDR1/Lyra-SDR-cpp.
+   Lyra Glass's complete source is at
+   https://github.com/n9bc/lyra-glass-mac.  Rick Langford's original
+   Lyra is at https://github.com/N8SDR1/Lyra-SDR-cpp.
 
 If you find any attribution issue in this file or a per-file
-header, please open an issue at the Lyra-cpp GitHub repository.
+header, please open an issue at the Lyra Glass GitHub repository.
 
 ---
 
 ## PortAudio (vendored, MIT license)
 
 Lyra-cpp vendors the **PortAudio 19.7.0** source under
-`third_party/portaudio/` and links it statically to drive the
-host-audio device layer for the Virtual Audio Cable engine
-(the full-duplex callback that bridges the PC sound devices to
-the IVAC rings).  PortAudio is © 1999-2006 Ross Bencina and
+`third_party/portaudio/` and links it statically for the
+Mac's microphone, sound output and clip playback.  PortAudio is © 1999-2006 Ross Bencina and
 Phil Burk and is distributed under the MIT license; its full
 license text is preserved verbatim at
 `third_party/portaudio/LICENSE.txt`.  PortAudio's MIT terms are
@@ -273,8 +272,9 @@ code, written to the model's published input/output contract.
 ## ONNX Runtime (vendored, MIT license)
 
 The Deep CW engine runs its model through **ONNX Runtime**
-(prebuilt CPU build, version 1.20.1), vendored under
-`third_party/onnxruntime/`.  ONNX Runtime is © Microsoft
+(CPU).  The headers of version 1.20.1 are in
+`third_party/onnxruntime/`.  The library itself is not in this
+repository; it comes from Homebrew.  ONNX Runtime is © Microsoft
 Corporation and is distributed under the MIT license, preserved
 at `third_party/onnxruntime/LICENSE` (third-party notices at
 `third_party/onnxruntime/ThirdPartyNotices.txt`).  Its MIT terms

@@ -34,7 +34,7 @@ Type a call to see its QRZ profile, the distance and heading, and the bands you 
 
 <img src="docs/images/cw.jpg" width="720" alt="The CW Decoder card beside the CW Skim card">
 
-CW Decoder reads the signal you are tuned to. CW Skim reads the CW signals across the band at once and lists the calls it hears. Both use Deep CW, a neural network by [e04](https://github.com/e04/deepcw-engine) that is included here.
+CW Decoder reads the signal you are tuned to. CW Skim reads many CW signals at once and lists the calls it hears. It covers the CW part of the US band plan, as far as your receiver reaches. CW Skim uses Deep CW, a neural network by [e04](https://github.com/e04/deepcw-engine) that is included here. CW Decoder starts with the Classic decoder, which comes from fldigi. To use Deep CW there too, click **Deep CW** on its card.
 
 ### Work a contest
 
@@ -46,7 +46,7 @@ Contest Entry marks stations you have already worked, and shows your score, rate
 
 ![A world map with day and night, live lightning and the antenna's heading](docs/images/map.jpg)
 
-The map shows day and night, live lightning, aurora, spots, the grids you have worked and where your antenna points. With a supported rotator connected, a click on the map turns the antenna.
+The map shows day and night, live lightning, aurora, spots, the grids you have worked and where your antenna points. With a supported rotator connected and the **Antenna** layer on, a click on the map turns the antenna.
 
 The [Lyra Glass help](docs/help/LYRA_GLASS.md) explains every card.
 
@@ -109,7 +109,7 @@ You don't need to know how to program, but you will paste commands into Terminal
 
 The radio engine shared with Lyra still uses Qt's Core and Gui libraries, which is why Homebrew installs `qt`. The interface doesn't use Qt.
 
-The first launch tunes the signal processing to your Mac. That can take 15 minutes, and it happens only once. Leave Lyra Glass open until the message closes. When macOS asks about devices on your local network, allow it, or Lyra Glass can't find the radio. The [build guide](docs/MACOS_BUILD.md) has the details.
+The first launch tunes the signal processing to your Mac. That can take 15 minutes, and it happens only once. Leave Lyra Glass open until the message closes. When macOS asks about devices on your local network, allow it, or Lyra Glass can't find the radio. The first message and the macOS prompts may say Lyra Mac Edition. They belong to Lyra Glass. The [build guide](docs/MACOS_BUILD.md) has the details.
 
 ### Update it
 
@@ -139,14 +139,14 @@ cmake --build build --target lyra_glass -j8
 
 ## Before you transmit
 
-Transmit is still being worked on, CW most of all. **Try it into a dummy load first, stay at the radio while it sends, and don't rely on Lyra Glass as your only protection.** The newest transmit changes pass their automatic tests. On a real Hermes Lite 2 those changes have only been tried briefly, in slightly newer versions: voice at about 2 watts, and CW from the CW Console into a dummy load at about 1 watt. The timing of the CW keyer is checked on a real Mac, because GitHub's virtual Macs often wake a waiting program too late to measure it reliably.
+Transmit is still being worked on, CW most of all. **Try it into a dummy load first, stay at the radio while it sends, and don't rely on Lyra Glass as your only protection.** The newest transmit changes pass their automatic tests. On a real Hermes Lite 2, the version of December 27, 2026 has been tried only with Tune and 2-Tone, into a dummy load at about half a watt. Voice at about 2 watts, and CW from the CW Console into a dummy load at about 1 watt, have been tried briefly in slightly newer versions. The timing of the CW keyer is checked on a real Mac, because GitHub's virtual Macs often wake a waiting program too late to measure it reliably.
 
 - **CW sounds too heavy.** At 21 and 30 words per minute, the speeds measured, each dit and dah from the CW Console is 16 to 20 ms too long, and the gaps are too short by about as much. At 30 words per minute the gaps are only half as long as they should be. Only the first dit or dah of a message comes out short.
 - **You can transmit outside the band.** Lyra Glass warns you with an amber frequency, but it doesn't stop you.
 - **Lyra can't stop the radio if the program crashes or the connection drops.** The radio then has to stop by itself. How long that takes has not been measured.
-- **SWR protection takes about a third of a second to act**, and sometimes longer.
+- **SWR protection takes about a third of a second to act**, and sometimes longer. It ignores power below about 1 watt, and it acts at an SWR of 5 unless you change the limit.
 - **A key or foot switch that is already down can transmit** when Lyra connects again with TX on.
-- **Wait a second after Tune before you key** from a foot switch or another program. If something keys within about 28 ms of Tune going off, a steady Tune carrier can go out in place of that one transmission. A program on TCI that sends both commands back to back is the likeliest cause. Letting go of the key, MOX or Space ends it, and so does the transmit time limit, but that is 10 minutes unless you change it.
+- **Wait a second after Tune before you key** from a foot switch or another program. If something keys within about 28 ms of Tune going off, a steady Tune carrier can go out in place of that one transmission. A program on TCI that sends both commands back to back is the likeliest cause. Letting go of the key, MOX or Space ends it, and so does the transmit time limit, but that is 10 minutes unless you change it, and it can be turned off.
 
 The help lists the [other known transmit faults](docs/help/LYRA_GLASS.md#known-transmit-faults).
 

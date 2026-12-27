@@ -87,8 +87,8 @@ upstream ramdor mainline with Reid's HL2-specific modifications.
   engine used by Lyra-cpp for the RX audio chain (NR,
   AGC, ANF, LMS, NB, AEPF, bandpass, demod, panel pan)
   and the TX audio chain (ALC, leveler, compressor,
-  CFC, PHROT).  PureSignal (v0.3) will additionally port
-  WDSP's calcc.c and iqc.c.  WDSP is GPL v3+.
+  CFC, PHROT).  PureSignal uses WDSP's calcc and iqc
+  through the library.  WDSP is GPL v3+.
   https://github.com/TAPR/OpenHPSDR-wdsp
 
 ### fldigi — CW (Morse) receive decoder
@@ -161,8 +161,7 @@ trail but **no code is incorporated from them**:
   Lyra-native code — nothing is copied from DeskHPSDR.
 - **pihpsdr** (John Melton, G0ORX) — used as a cross-
   reference for HL2 protocol verification during the
-  PA-enable + ATT-on-TX reconcile work (see CLAUDE.md
-  §15.26 for the cross-reference investigation trail).
+  PA-enable + ATT-on-TX reconcile work.
   https://github.com/dl1ycf/pihpsdr
 - **Quisk** — additionally cross-referenced for HL2 C&C
   register decoding during the same investigation.

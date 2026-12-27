@@ -1,10 +1,10 @@
 # QRV service — Hostinger upload kit
 
+This is for the person who runs qrvsdr.cc. You don't need it to build or use Lyra Glass.
+
 First-slice PHP API for **qrvsdr.cc**. Not compiled into Lyra. No secrets in this folder.
 
 Lyra, **STD**, and **SDRLogger+** (`app`: `Logger`) HTTPS-POST heartbeats here. One Hostinger **Deploy** of `include/validate.php` (plus the mode-column ALTER if the live DB is still `VARCHAR(8)`). A Hostinger **cron** job PATCHes **one** Discord `#qrv` message. Exact Hz and the operator note are stored for the in-app roster and **never** sent to Discord.
-
-Client contract (all three apps): `docs/architecture/qrv_client.md`.
 
 ## Layout on the account
 

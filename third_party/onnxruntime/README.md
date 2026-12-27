@@ -1,32 +1,12 @@
-# ONNX Runtime (vendored, prebuilt CPU)
+# ONNX Runtime (headers and license)
 
-Lyra's Deep CW neural CW decoder (`src/dsp/deepcw/`) runs its ONNX model
-through **ONNX Runtime** (MIT, © Microsoft). We vendor the official **prebuilt
-CPU** package for Windows x64.
+Lyra's Deep CW decoder (`src/dsp/deepcw/`) runs its model through
+**ONNX Runtime** (MIT license, © Microsoft).
 
-**Version:** 1.20.1 (see `VERSION_NUMBER`). License: MIT (`LICENSE`,
-`ThirdPartyNotices.txt`).
+This folder has the API headers of version 1.20.1 in `include/`, the `LICENSE`,
+`ThirdPartyNotices.txt` and `VERSION_NUMBER`. The library itself is not here.
+On a Mac it comes from Homebrew:
 
-## What is committed vs. not
-
-- **Committed:** `include/` (API headers), `LICENSE`, `ThirdPartyNotices.txt`,
-  `VERSION_NUMBER`, this README.
-- **Not committed (git-ignored):** `lib/` (the ~11 MB `onnxruntime.dll` +
-  import libs). These are large binaries; they are repopulated from the official
-  release, and shipped to users via the installer.
-
-## Repopulate `lib/` (needed to build)
-
-Download `onnxruntime-win-x64-1.20.1.zip` from the official release:
-
-    https://github.com/microsoft/onnxruntime/releases/tag/v1.20.1
-
-Unzip and copy into `third_party/onnxruntime/lib/`:
-
-- `onnxruntime.dll`
-- `onnxruntime.lib`
-- `onnxruntime_providers_shared.dll`
-- `onnxruntime_providers_shared.lib`
-
-CMake links `onnxruntime.lib` (include dir = `third_party/onnxruntime/include`)
-and post-build-copies `onnxruntime.dll` next to the Lyra executable.
+```bash
+brew install onnxruntime
+```
