@@ -3,7 +3,7 @@
 // Ported from: openHPSDR Thetis (MI0BOT fork)
 // Upstream: https://github.com/mi0bot/OpenHPSDR-Thetis
 // Upstream mainline: https://github.com/ramdor/Thetis
-// Source file: ChannelMaster/cmbuffs.c (whole file, verbatim)
+// Source file: ChannelMaster/cmbuffs.c (whole file; one deviation, below)
 // Source version: 2.10.3.13 (MI0BOT HL2 fork)
 // Original copyright: (C) 2014 Warren Pratt, NR0V
 // License: GNU General Public License v2 or later
@@ -13,7 +13,10 @@
 // retrofit and its operator-rejected deviations)
 // ============================================================
 //
-// Every function body is the reference cmbuffs.c VERBATIM.  The
+// Every function body is the reference cmbuffs.c VERBATIM but for
+// one Lyra deviation (documented): destroy_cmbuffs waits for the CM
+// thread to end, by a count of threads in the struct.  The reference
+// gives it Sleep(2), but xcmaster() may take longer.  The
 // retrofit's deviations are gone: no calloc/free substitution for
 // malloc0/_aligned_free, no intptr_t round-trip casts, no
 // destroy-time null guard, no Lyra-side co-allocation of
@@ -49,16 +52,28 @@
 
 namespace lyra::wire {
 
-// Reference cmbuffs.c:29-33 (verbatim):
+// Ends the CM thread.  The count is its last touch of `a`: the closer may free it from
+// then on.
+static void end_cmthread (CMB a)
+{
+	_InterlockedDecrement (&a->threadsup);
+	_endthread();
+}
+
+// Reference cmbuffs.c:29-33 (verbatim but for the count):
 
 void start_cmthread (int id)
 {
+	CMB a = pcm->pdbuff[id];
+	_InterlockedIncrement (&a->threadsup);			// before the thread can end
 #pragma warning(suppress: 4312)  // verbatim text wins: reference passes int as void* thread arg
 #pragma warning(suppress: 4189)  // verbatim text wins: reference keeps `handle` for the commented SetThreadPriority
 	// Width-safe int<->pointer round trip via intptr_t.  MSVC only
 	// warns here (suppressed above); clang rejects the direct cast
 	// outright on LP64, so the intermediate is required.
 	HANDLE handle = (HANDLE) _beginthread(cm_main, 0, (void *)(intptr_t)id);
+	if (handle == (HANDLE)(intptr_t) -1)
+		_InterlockedDecrement (&a->threadsup);		// no thread, so nothing to wait for
 	//SetThreadPriority(handle, THREAD_PRIORITY_HIGHEST);
 }
 
@@ -89,10 +104,11 @@ void create_cmbuffs (int id, int accept, int max_insize, int max_outsize, int ou
 	start_cmthread (id);
 }
 
-// Reference cmbuffs.c:60-76 (verbatim):
+// Reference cmbuffs.c:60-76 (verbatim but for the wait and csIN):
 
 void destroy_cmbuffs (int id)
 {
+	int n;
 	CMB a = pcm->pcbuff[id];
 	InterlockedBitTestAndReset(&a->accept, 0);		// shut the Inbound() gate to prevent new infusions
 	EnterCriticalSection (&a->csIN);				// wait until the current Inbound() infusion is finished
@@ -101,7 +117,15 @@ void destroy_cmbuffs (int id)
 	InterlockedBitTestAndReset(&a->run, 0);			// set a trap for the CM thread
 	ReleaseSemaphore(a->Sem_BuffReady, 1, 0);		// be sure the CM thread can pass WaitForSingleObject in cm_main()									//
 	LeaveCriticalSection (&a->csOUT);				// let the thread pass to the trap in cmdata()
-	Sleep (2);										// wait for the CM thread to die
+	LeaveCriticalSection (&a->csIN);
+	// Wait for the CM thread to die.  There is no limit: this only runs at quit, the caller
+	// frees what xcmaster() uses right after, and the quit watchdog (10 s) ends a hang.
+	for (n = 1; _InterlockedAnd (&a->threadsup, 0xffffffff); n++)
+	{
+		Sleep (1);
+		if (n % 10 == 0)
+			ReleaseSemaphore (a->Sem_BuffReady, 1, 0);
+	}
 	DeleteCriticalSection (&a->csOUT);
 	DeleteCriticalSection (&a->csIN);
 	CloseHandle (a->Sem_BuffReady);
@@ -168,7 +192,7 @@ void cmdata (int id, double* out)
 	if (!_InterlockedAnd (&a->run, 1))
 	{
 		LeaveCriticalSection (&a->csOUT);
-		_endthread();
+		end_cmthread (a);
 		return; //MW0LGE_21k5
 	}
 	if (a->r1_outsize > (a->r1_active_buffsize - a->r1_outidx))
@@ -208,10 +232,13 @@ void cm_main (void *pargs)
 		cmdata (id, pcm->in[id]);
 		xcmaster(id);
 	}
-	_endthread();
+	end_cmthread (a);
 }
 
-// Reference cmbuffs.c:170-187 (verbatim):
+// Reference cmbuffs.c:170-187 (verbatim).  Nothing in Lyra calls it, but for
+// SetXcmInrate, which nothing calls.  It keeps the short wait: SetXcmInrate holds
+// update[], which xcmaster() needs, so waiting for the CM thread here would
+// deadlock.  A late thread goes on beside the new one, and both are counted.
 
 void SetCMRingOutsize (int id, int size)
 {

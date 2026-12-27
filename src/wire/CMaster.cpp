@@ -352,8 +352,8 @@ void create_cmaster()
 	// alloc_analyzer(1, 0, 16384);
 }
 
-// Reference cmaster.c:322-337 (verbatim; DEFERRED lines carried
-// in place as reference text):
+// Reference cmaster.c:322-337 (verbatim but for the order at the end;
+// DEFERRED lines carried in place as reference text):
 
 void destroy_cmaster()
 {
@@ -375,8 +375,8 @@ void destroy_cmaster()
 	destroy_rcvr();
 	for (i = 0; i < pcm->cmSTREAM; i++)
 	{
-		DeleteCriticalSection (&pcm->update[i]);
 		destroy_cmbuffs (i);
+		DeleteCriticalSection (&pcm->update[i]);		// Lyra deviation (documented): after the CM thread, which enters it
 		_aligned_free (pcm->in[i]);
 	}
 }
@@ -499,7 +499,11 @@ void xcmaster (int stream)
 		// DEFERRED [pipe unported — diagnostic tap]:
 		//   xpipe (stream, 1, pcm->xmtr[tx].out);
 		// Spectrum0 (1, stream, 0, 0, pcm->xmtr[tx].out[0]);									// panadapter
-		xMixAudio (0, 0, chid (stream, 0), pcm->xmtr[tx].out[2]);								// mix monitor audio
+		// NOT CALLED in Lyra: xMixAudio (0, 0, chid (stream, 0), pcm->xmtr[tx].out[2]);
+		// Lyra's mixer 0 has the receive input only, so this never mixed
+		// anything (the monitor is fed by the taps above).  But it still read
+		// the mixer from this thread on every block, and a sample-rate change
+		// destroys and recreates that mixer: a crash when the two met.
 		xtxgain (pcm->xmtr[tx].pgain);															// Gain for Penelope & amp_protect
 		xeer (pcm->xmtr[tx].peer);																// EER transmission
 		xilv(pcm->xmtr[tx].pilv, pcm->xmtr[tx].out);											// interleave EER, call Outbound()

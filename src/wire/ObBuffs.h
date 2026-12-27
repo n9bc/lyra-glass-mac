@@ -3,7 +3,7 @@
 // Ported from: openHPSDR Thetis (MI0BOT fork)
 // Upstream: https://github.com/mi0bot/OpenHPSDR-Thetis
 // Upstream mainline: https://github.com/ramdor/Thetis
-// Source file: ChannelMaster/obbuffs.h (whole file, verbatim)
+// Source file: ChannelMaster/obbuffs.h (whole file, verbatim but for `threadup`)
 // Source version: 2.10.3.13 (MI0BOT HL2 fork)
 // Original copyright: (C) 2014 Warren Pratt, NR0V
 // License: GNU General Public License v2 or later
@@ -87,13 +87,17 @@ typedef struct _obb
 	CRITICAL_SECTION csOUT;						// used to block output while parameters are updated or buffers flushed
 	CRITICAL_SECTION csIN;						// used to block input while parameters are updated or buffers flushed
 	double* out;
+	volatile long threadup;						// Lyra deviation (documented): 1 while ob_main may still use this
 } obb, *OBB;
 
 // Reference obbuffs.h:65-79 (verbatim):
 
 extern void create_obbuffs (int id, int accept, int max_insize, int outsize);
 
-extern void destroy_obbuffs (int id);
+// Lyra deviation (documented): waits up to `timeout` ms for the ring's thread to end.  Returns 0
+// if it is still running: what sendOutbound uses must be kept then.
+#define OBTHREAD_WAIT	(500)
+extern int destroy_obbuffs (int id, int timeout = OBTHREAD_WAIT);
 
 extern void flush_obbuffs (int id);
 

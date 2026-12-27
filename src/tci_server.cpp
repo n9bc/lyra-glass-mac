@@ -48,6 +48,9 @@ constexpr auto kKeyCombo    = "tci/combo_sdrloggerplus";   // Lyra↔SDRLogger+ 
 constexpr qint64 kVfoLo = 10000;
 constexpr qint64 kVfoHi = 2147483647;
 
+// A frequency that a client may set.  Any other would be cut to 32 bits.
+bool tunableHz(qint64 hz) { return hz > 0 && hz <= kVfoHi; }
+
 double dbToLinear(double db) {
     if (db <= -60.0) return 0.0;
     return std::pow(10.0, db / 20.0);
@@ -2004,7 +2007,7 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
         if (!okc) return;
         if (args.size() >= 2) {
             bool f=false; qint64 v=args[1].toLongLong(&f);
-            if (f && stream_ && (ch == 0 || ch == 1)) {
+            if (f && stream_ && tunableHz(v) && (ch == 0 || ch == 1)) {
                 // Cross-band while transmitting: ignored, and the client is
                 // told the unchanged frequency so its display re-syncs.
                 if (stream_->txBlocksBandJump(quint32(v), ch == 1))
@@ -2035,7 +2038,7 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
         const qint64 offB = engine_ ? engine_->markerOffsetHzRx2() : 0;
         if (args.size() >= 3) {
             bool f = false; const qint64 v = args[2].toLongLong(&f);
-            if (f && stream_) {
+            if (f && stream_ && tunableHz(v) && tunableHz(v - (rxi == 0 ? offA : offB))) {
                 // Cross-band while transmitting: ignored, and the client is
                 // told the unchanged frequency so its display re-syncs.
                 if (rxi == 0) {
@@ -2087,9 +2090,9 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
             : (engine_ ? engine_->liveMarkerOffsetHz() : 0);
         if (args.size() >= 3) {                        // SET — vfo = centre + off
             bool oko=false; const qint64 off = args[2].toLongLong(&oko);
-            if (!oko) return;
+            if (!oko || off > kVfoHi || off < -kVfoHi) return;
             const qint64 target = centre + off;
-            if (target <= 0) return;
+            if (!tunableHz(target)) return;
             // Cross-band while transmitting: ignored (the client's next IF
             // read returns the unchanged offset).
             if (rxi == 1 ? stream_->txBlocksBandJump(quint32(target), true)
@@ -2165,7 +2168,7 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
     // ── audio: VOLUME / MUTE / RX_VOLUME / RX_MUTE ───────────────
     if (cmd == QStringLiteral("VOLUME")) {
         if (!args.isEmpty() && engine_) { bool f=false; double db=args[0].toDouble(&f);
-            if (f) engine_->setVolume(dbToLinear(db)); }
+            if (f && std::isfinite(db)) engine_->setVolume(dbToLinear(db)); }
         else if (engine_) sendTo(ws, QStringLiteral("volume:%1").arg(qRound(engine_->volumeDb())));
         return;
     }
@@ -2180,7 +2183,7 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
         bool okc=false; const int rx = args.size()>=1 ? parseChannel(args[0],&okc) : -1;
         if (!okc) return;
         if (args.size() >= 3 && engine_) { bool f=false; double db=args[2].toDouble(&f);
-            if (f) {
+            if (f && std::isfinite(db)) {
                 if (rx == 0) engine_->setVolume(dbToLinear(db));
                 else if (rx == 1) engine_->setVolumeRx2(dbToLinear(db));
             }
@@ -2760,7 +2763,7 @@ void TciServer::dispatch(lyra::net::WebSocket *ws, const QString &cmd,
                 if (g && c) argb = c;
             }
             const QString text = args.size() >= 5 ? args.mid(4).join(QLatin1Char(',')) : QString();
-            if (f) spots_->addSpot(args[0], args[1], hz, argb, text);
+            if (f && tunableHz(hz)) spots_->addSpot(args[0], args[1], hz, argb, text);
         }
         return;
     }

@@ -42,6 +42,10 @@ public:
     Severity severity() const { return severity_; }
     double   offsetSec() const { return offset_; }
 
+    // How far the PC clock is ahead: sent and received by the PC at t1 and t4,
+    // received and sent by the server at t2 and t3.
+    static double pcAheadSec(double t1, double t2, double t3, double t4);
+
 signals:
     // offsetSec > 0 means the PC clock is AHEAD of true UTC.
     void result(double offsetSec, const QString &server, int severity,

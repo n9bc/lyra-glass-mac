@@ -1977,6 +1977,19 @@ if(APPLE)
     add_test(NAME tune_drive_limits_fold COMMAND test_tune_drive_limits fold)
     add_test(NAME tune_drive_limits_fold_capped COMMAND test_tune_drive_limits fold-capped)
 
+    # Which way the PC clock is off, and the highest rated power of the power meter.
+    #   ctest --test-dir build -R '^clock_and_power$'
+    add_executable(test_clock_and_power EXCLUDE_FROM_ALL
+        scratch/test_clock_and_power.cpp
+        "$<FILTER:$<TARGET_OBJECTS:lyra>,EXCLUDE,/src/main\\.cpp\\.o$>")
+    add_dependencies(test_clock_and_power lyra)
+    target_include_directories(test_clock_and_power PRIVATE src)
+    target_compile_options(test_clock_and_power PRIVATE -fdeclspec)
+    target_compile_definitions(test_clock_and_power PRIVATE ${_band_defs})
+    target_link_libraries(test_clock_and_power PRIVATE ${_band_libs})
+    set_target_properties(test_clock_and_power PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    add_test(NAME clock_and_power COMMAND test_clock_and_power)
+
     # In CW the radio keys itself; SWR protection and the time limit hold there
     # too, and TX off, Inhibit and the other locks against the KEY jack, the foot
     # switch and text.  Built the same way.
@@ -2036,7 +2049,7 @@ if(APPLE)
             filter-settle filter-settle-band filter-mox-gap
             filter-mox-gap-split filter-mox-time filter-back filter-cancel filter-recall stuck-filter
             gap-messages gap-speeds gap-ten gap-queue gap-stop gap-hold gap-typed gap-tci send-result
-            tci-gone tci-tune zero-any-mode cap-any-mode key-line-watch stuck-key-line-watch
+            tci-gone tci-tune tci-frequency tune-stop zero-any-mode cap-any-mode key-line-watch stuck-key-line-watch
             dash-line-watch foot-no-watch
             cw-watts-typed cw-watts-macro cw-watts-tci cw-watts-key cw-watts-usb-key
             cw-watts-paddle cw-watts-dits cw-watts-mox-paddle cw-watts-cap
@@ -2362,6 +2375,23 @@ if(APPLE)
     target_include_directories(test_aamix_close PRIVATE src)
     target_compile_options(test_aamix_close PRIVATE -fdeclspec)
     add_test(NAME aamix_close COMMAND test_aamix_close)
+
+    # Closing a ring buffer must wait for its thread to end and for a producer inside it.
+    # Build + run:  cmake --build build --target test_ob_cm_buffs_close && ctest --test-dir build -R '^ob_cm_buffs_close$'
+    add_executable(test_ob_cm_buffs_close EXCLUDE_FROM_ALL
+        scratch/test_ob_cm_buffs_close.cpp
+        src/wire/ObBuffs.cpp
+        src/wire/CmBuffs.cpp
+        src/wire/CMaster.cpp
+        src/wire/cmsetup.cpp
+        src/wire/ILV.cpp
+        src/wire/TxGain.cpp
+        src/wire/AAMix.cpp
+        src/wire/cmcomm.cpp
+    )
+    target_include_directories(test_ob_cm_buffs_close PRIVATE src)
+    target_compile_options(test_ob_cm_buffs_close PRIVATE -fdeclspec)
+    add_test(NAME ob_cm_buffs_close COMMAND test_ob_cm_buffs_close)
 endif()
 
 # LyraDSP test harness (ctest label `lyradsp`).

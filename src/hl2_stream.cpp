@@ -1285,7 +1285,7 @@ void HL2Stream::open(const QString &ip) {
         setTwoToneEnabled(false);
     if (noiseEnabled_.load(std::memory_order_relaxed))
         setNoiseEnabled(false);
-    tuneEnabled_.store(false, std::memory_order_relaxed);
+    endTuneTone_();
     twoToneEnabled_.store(false, std::memory_order_relaxed);
     noiseEnabled_.store(false, std::memory_order_relaxed);
     requestedMox_  = false;
@@ -1758,7 +1758,7 @@ void HL2Stream::close() {
         setTwoToneEnabled(false);
     if (noiseEnabled_.load(std::memory_order_relaxed))
         setNoiseEnabled(false);
-    tuneEnabled_.store(false, std::memory_order_relaxed);
+    endTuneTone_();
     twoToneEnabled_.store(false, std::memory_order_relaxed);
     noiseEnabled_.store(false, std::memory_order_relaxed);
     requestedMox_  = false;
@@ -1925,19 +1925,27 @@ void HL2Stream::close() {
 
     // P3 (2026-06-12) — reference StopAudio (netInterface.c:112-113):
     // tear down the per-session obbuffs ring pair created by
-    // UpdateRadioProtocolSampleSize at open().  destroy_obbuffs'
-    // verbatim `obp.pcbuff[0] == NULL` guard covers close-before-
-    // first-open; close()'s own NO-OP early-return above prevents a
-    // double-close double-free (the reference does not clear the
-    // obp aliases after free — P1 verbatim).
-    lyra::wire::destroy_obbuffs(0);
-    lyra::wire::destroy_obbuffs(1);
+    // UpdateRadioProtocolSampleSize at open().  A ring that isn't there
+    // is left alone.  Both threads together get 500 ms (the second at
+    // least 100): the writer may have taken 1 s above, and the main
+    // thread must not hang for 2.
+    QElapsedTimer ringWait;
+    ringWait.start();
+    bool pumpsEnded = lyra::wire::destroy_obbuffs(0) != 0;
+    const int waitLeft = std::max(100, OBTHREAD_WAIT - static_cast<int>(ringWait.elapsed()));
+    pumpsEnded = lyra::wire::destroy_obbuffs(1, waitLeft) != 0 && pumpsEnded;
     if (lyra::wire::prn != nullptr) {
         // Close the 4 P1 sems (ref network.c:1464-1467) — AFTER
         // destroy_obbuffs, unlike the reference: until the pumps are
         // gone, sendOutbound() still releases hsend*Sem and could have
         // been waiting on hobbuffsRun[] (see obStopWait above).  Null-
         // cleared for a clean re-open (open() recreates them).
+        // A pump that did not end may still use them: then they are only
+        // cleared, and kept.
+        if (!pumpsEnded) {
+            lyra::wire::prn->hsendIQSem = lyra::wire::prn->hsendLRSem = nullptr;
+            lyra::wire::prn->hobbuffsRun[0] = lyra::wire::prn->hobbuffsRun[1] = nullptr;
+        }
         if (lyra::wire::prn->hsendIQSem)     { ::CloseHandle(lyra::wire::prn->hsendIQSem);     lyra::wire::prn->hsendIQSem = nullptr; }
         if (lyra::wire::prn->hsendLRSem)     { ::CloseHandle(lyra::wire::prn->hsendLRSem);     lyra::wire::prn->hsendLRSem = nullptr; }
         if (lyra::wire::prn->hobbuffsRun[0]) { ::CloseHandle(lyra::wire::prn->hobbuffsRun[0]); lyra::wire::prn->hobbuffsRun[0] = nullptr; }
@@ -5242,6 +5250,19 @@ void HL2Stream::tellRefused_() {
     if (text == keyRefusedText_) return;
     keyRefusedText_ = text;
     emit keyRefusedTextChanged(keyRefusedText_);
+}
+
+// Not setTuneEnabled(false), which looks at what is on the air and can stop it: open() and
+// close() are in the middle of clearing that.  The flag alone would leave the generator
+// running, and the next voice over would send its tone.
+void HL2Stream::endTuneTone_() {
+    if (!tuneEnabled_.exchange(false, std::memory_order_relaxed)) return;
+    std::function<void(bool)> fwd;
+    {
+        std::lock_guard<std::mutex> lk(txControlMtx_);
+        fwd = txControl_.setTune;
+    }
+    if (fwd) fwd(false);
 }
 
 void HL2Stream::disarmTestSignals_() {

@@ -82,6 +82,7 @@ void SpotHoleFeeder::fetch() {
     lyra::net::send(req, [this, guard](const lyra::net::HttpResponse &reply) {
         if (!guard) return;
         fetching_ = false;
+        if (!enabled_) return;      // switched off while this was loading
         if (!reply.ok()) {
             emit statusChanged(QString::fromStdString(reply.error));
             return;

@@ -6754,6 +6754,57 @@ static void tciGone(Rig &r) {
     }
 }
 
+// Tune ends with the link, and its tone generator too: left on, the next voice over would
+// send the tone in place of the voice.
+static void tuneStop(Rig &r) {
+    auto &st = r.st;
+    bool tone = false;
+    HL2Stream::TxControl tx;
+    tx.setTune = [&tone](bool on) { tone = on; };
+    st.registerTxControl(tx);
+    r.mode(kUsb);
+    spin(300);
+    CHECK(st.setTuneEnabled(true));
+    st.requestMox(true);
+    spin(300);
+    CHECK(st.moxActive() && tone);
+    reconnect(r);                                     // on the air until its close()
+    CHECK(!st.tuneEnabled() && !st.moxActive());
+    CHECK(!tone);
+    spin(500);
+    st.requestMox(true);
+    spin(300);
+    CHECK(st.moxActive() && !tone);
+    st.requestMox(false);
+    spin(300);
+
+    // Armed, and the link goes before MOX is there.
+    CHECK(st.setTuneEnabled(true));
+    CHECK(tone);
+    st.close();
+    CHECK(!st.tuneEnabled() && !tone);
+    st.registerTxControl({});
+}
+
+// A frequency that doesn't fit is ignored.  Cut to 32 bits it would be another one.
+static void tciFrequency(Rig &r) {
+    auto &st = r.st;
+    TciRig t(st);
+    auto *ws = t.joins();
+    st.setRx1FreqHz(14200000);
+    spin(100);
+    // 2^32 + 7.1 MHz, which 32 bits make 7.1 MHz of.
+    for (const char *bad : {"dds:0,4302067296;", "vfo:0,0,4302067296;", "if:0,0,4302067296;",
+                            "if:0,0,9223372036854775807;", "dds:0,0;", "dds:0,-14100000;", "vfo:0,0,-14100000;"}) {
+        t.says(ws, bad);
+        spin(50);
+        SAME(st.rx1FreqHz(), 14200000);
+    }
+    t.says(ws, "dds:0,14100000;");
+    spin(50);
+    SAME(st.rx1FreqHz(), 14100000);
+}
+
 // Tune from a client is a carrier in place of what is on the air, so it is let into its
 // own over and nobody else's.  Refused, the client is told that Tune is off.
 static void tciTune(Rig &r) {
@@ -8381,6 +8432,8 @@ int main(int argc, char **argv) {
     else if (c == "stuck-xvtr") xvtrStuck(r);
     else if (c == "tci-gone") tciGone(r);
     else if (c == "tci-tune") tciTune(r);
+    else if (c == "tci-frequency") tciFrequency(r);
+    else if (c == "tune-stop") tuneStop(r);
     else if (c == "zero-any-mode") zeroAnyMode(r);
     else if (c == "cap-any-mode") capAnyMode(r);
     else if (c == "key-line-watch" || c == "stuck-key-line-watch") keyLineWatch(r, false);
