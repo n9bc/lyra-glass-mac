@@ -2036,7 +2036,7 @@ if(APPLE)
             filter-settle filter-settle-band filter-mox-gap
             filter-mox-gap-split filter-mox-time filter-back filter-cancel filter-recall stuck-filter
             gap-messages gap-speeds gap-ten gap-queue gap-stop gap-hold gap-typed gap-tci send-result
-            tci-gone tci-tune zero-any-mode cap-any-mode key-line-watch stuck-key-line-watch
+            tci-gone tci-tune tci-frequency tune-stop zero-any-mode cap-any-mode key-line-watch stuck-key-line-watch
             dash-line-watch foot-no-watch
             cw-watts-typed cw-watts-macro cw-watts-tci cw-watts-key cw-watts-usb-key
             cw-watts-paddle cw-watts-dits cw-watts-mox-paddle cw-watts-cap
